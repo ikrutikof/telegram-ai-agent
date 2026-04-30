@@ -9,6 +9,7 @@ from telegram_bot.core.handlers import commands
 from telegram_bot.core.handlers.tail import handle_tail_command
 from telegram_bot.core.services import cc_modes
 from telegram_bot.core.services.bot_commands import build_bot_commands
+from telegram_bot.core.services.bot_mcp_runtime import ensure_bot_runtime_mcp_config
 from telegram_bot.core.services.claude import SessionManager
 from telegram_bot.core.services.providers import CODEX_ADAPTER, choose_available_engine
 from telegram_bot.core.services.topic_config import TopicConfig
@@ -167,3 +168,33 @@ def test_mcp_bot_server_imports() -> None:
     assert hasattr(module, "send_image")
     assert hasattr(module, "send_document")
     assert not hasattr(module, "send_file")
+
+
+def test_runtime_mcp_path_is_absolute(tmp_path: Path, monkeypatch) -> None:
+    """The returned path is consumed by `claude --mcp-config` running with a
+    different cwd. A relative path resolves against claude's cwd and the file
+    is then "not found", so the TUI exits before readiness — surfaced to the
+    user as a generic `CC TUI start timeout`.
+    """
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    bot_root = tmp_path / "bot"
+    bot_root.mkdir()
+    monkeypatch.chdir(bot_root)
+
+    relative_runtime = Path("tmux_sessions") / "cc-test" / "mcp.runtime.json"
+
+    returned = ensure_bot_runtime_mcp_config(
+        base_mcp_config=None,
+        channel_key=(-100, 8),
+        runtime_path=relative_runtime,
+        project_root=project_root,
+    )
+
+    expected = (bot_root / relative_runtime).resolve()
+    assert Path(returned) == expected
+    assert Path(returned).is_absolute()
+    assert expected.is_file()
+    payload = json.loads(expected.read_text(encoding="utf-8"))
+    assert payload["mcpServers"]["bot"]["env"]["TELEGRAM_CHAT_ID"] == "-100"
+    assert payload["mcpServers"]["bot"]["env"]["TELEGRAM_THREAD_ID"] == "8"

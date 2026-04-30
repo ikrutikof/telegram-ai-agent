@@ -78,6 +78,12 @@ def ensure_bot_runtime_mcp_config(
     The generated file is intentionally recoverable: callers can recreate it
     from ``channel_key`` and the base config before every tmux respawn.
     """
+    # Resolve to an absolute path: the returned string is passed to
+    # `claude --mcp-config <path>`, which runs with `cwd=<project>` (often
+    # different from the bot's working dir). A relative path resolves against
+    # claude's cwd and the file is then "not found" — the TUI exits silently
+    # before the readiness probe and the user sees `CC TUI start timeout`.
+    runtime_path = Path(runtime_path).resolve()
     base_path = _resolve_base_config(base_mcp_config, runtime_path, project_root)
     root = _project_root_from_base(base_path, project_root)
     data = _load_mcp_config(base_path) if base_path is not None else {"mcpServers": {}}
