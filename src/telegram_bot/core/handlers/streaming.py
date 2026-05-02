@@ -18,11 +18,14 @@ from aiogram.utils.text_decorations import HtmlDecoration
 from telegram_bot.core.keyboards import topic_keyboard
 from telegram_bot.core.messages import t
 from telegram_bot.core.services.claude import SessionManager, StreamEvent
+from telegram_bot.core.services.context_query import query_context
 from telegram_bot.core.services.live_buffer import LiveStatusBuffer
+from telegram_bot.core.services.pin_manager import PinManager
 from telegram_bot.core.services.providers import choose_available_engine, engine_display_name
 from telegram_bot.core.services.telegram_utils import send_html_with_fallback
 from telegram_bot.core.services.tmux_manager import TmuxManager
 from telegram_bot.core.services.topic_config import StreamMode, TopicConfig
+from telegram_bot.core.services.usage_tracker import UsageTracker
 from telegram_bot.core.types import ChannelKey
 from telegram_bot.core.types import channel_key as get_channel_key
 from telegram_bot.core.utils.telegram_html import (
@@ -55,6 +58,10 @@ _DEFAULT_CALLER_STREAM_MODE: StreamMode = "verbose"
 
 # Per-key lock — see ensure_exec_mode_ready docstring.
 _lazy_start_locks: dict[ChannelKey, asyncio.Lock] = {}
+
+# Strong refs to fire-and-forget pin-refresh tasks — without these the
+# tasks could be GC'd before completion (RUF006).
+_pending_pin_tasks: set[asyncio.Task[None]] = set()
 
 
 def _resolve_stream_mode(
@@ -544,6 +551,8 @@ async def send_streaming_response(
     git_sync: Any | None = None,
     tmux_manager: TmuxManager | None = None,
     topic_config: TopicConfig | None = None,
+    usage_tracker: UsageTracker | None = None,
+    pin_manager: PinManager | None = None,
 ) -> None:
     """Send prompt to CC with streaming and deliver response to user.
 
@@ -731,6 +740,68 @@ async def send_streaming_response(
     # so no post-stream recording is needed here.
     final_text = response or (ctx.accumulated_text if not used_tmux else "")
     if not final_text:
+        _schedule_pin_refresh(
+            message, channel_key, session_manager, usage_tracker, pin_manager, used_tmux
+        )
         return
 
     await _send_final_response(ctx, final_text)
+    _schedule_pin_refresh(
+        message, channel_key, session_manager, usage_tracker, pin_manager, used_tmux
+    )
+
+
+def _schedule_pin_refresh(
+    message: Message,
+    channel_key: ChannelKey,
+    session_manager: SessionManager,
+    usage_tracker: UsageTracker | None,
+    pin_manager: PinManager | None,
+    used_tmux: bool,
+) -> None:
+    """Spawn a fire-and-forget task to update the topic's pinned status."""
+    if usage_tracker is None or pin_manager is None or message.bot is None:
+        return
+    bot = message.bot
+    task = asyncio.create_task(
+        _refresh_pin(bot, channel_key, session_manager, usage_tracker, pin_manager, used_tmux)
+    )
+    _pending_pin_tasks.add(task)
+    task.add_done_callback(_pending_pin_tasks.discard)
+
+
+async def _refresh_pin(
+    bot: Any,
+    channel_key: ChannelKey,
+    session_manager: SessionManager,
+    usage_tracker: UsageTracker,
+    pin_manager: PinManager,
+    used_tmux: bool,
+) -> None:
+    """Pull current /context, render the status text, and refresh the pin.
+
+    Best-effort: any failure is logged and swallowed so a broken pin update
+    can't disrupt the user's response delivery.
+    """
+    try:
+        session_id = session_manager.get_current_session_id(channel_key)
+        if session_id:
+            session = session_manager._get_session(channel_key)
+            cwd = session.cwd or "."
+            engine = session.engine
+            ctx_pair = await query_context(session_id, cwd)
+            if ctx_pair is not None:
+                used, total = ctx_pair
+                usage_tracker.set_context(channel_key, used, total)
+        else:
+            session = session_manager._get_session(channel_key)
+            engine = session.engine
+
+        exec_mode = "tmux" if used_tmux else "subprocess"
+        first_line, second_line = usage_tracker.format_pin(
+            channel_key, engine=engine, exec_mode=exec_mode
+        )
+        text = f"{first_line}\n{second_line}" if second_line else first_line
+        await pin_manager.refresh(bot, channel_key, text)
+    except Exception:
+        logger.warning("Pin refresh failed for %s", channel_key, exc_info=True)

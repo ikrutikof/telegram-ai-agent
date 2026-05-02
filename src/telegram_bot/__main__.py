@@ -29,9 +29,11 @@ from telegram_bot.core.middleware.auth import AuthMiddleware
 from telegram_bot.core.services.bot_commands import setup_bot_commands
 from telegram_bot.core.services.claude import SessionManager
 from telegram_bot.core.services.message_queue import MessageQueue
+from telegram_bot.core.services.pin_manager import PinManager
 from telegram_bot.core.services.tmux_manager import TmuxManager
 from telegram_bot.core.services.topic_config import TopicConfig
 from telegram_bot.core.services.transcriber import Transcriber
+from telegram_bot.core.services.usage_tracker import UsageTracker
 from telegram_bot.core.types import ChannelKey
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,8 @@ async def process_queue_item(
     bot: Bot,
     session_manager: SessionManager,
     tmux_manager: TmuxManager,
+    usage_tracker: UsageTracker,
+    pin_manager: PinManager,
 ) -> None:
     """Send a queued prompt to CC; on session change, notify the user."""
     old_session_id = session_manager.get_current_session_id(channel_key)
@@ -79,7 +83,13 @@ async def process_queue_item(
     if reply_message is None:
         return
     await send_streaming_response(
-        reply_message, session_manager, channel_key, prompt, tmux_manager=tmux_manager
+        reply_message,
+        session_manager,
+        channel_key,
+        prompt,
+        tmux_manager=tmux_manager,
+        usage_tracker=usage_tracker,
+        pin_manager=pin_manager,
     )
 
 
@@ -103,7 +113,13 @@ async def _start() -> None:
     )
     tmux_manager.wire_live_buffer(bot=bot, topic_config=topic_config)
     tmux_manager.restore_all()
-    session_manager = SessionManager(settings, topic_config=topic_config)
+    usage_tracker = UsageTracker()
+    pin_manager = PinManager(
+        state_path=Path(settings.session_mapping_path).parent / "pinned_status.json",
+    )
+    session_manager = SessionManager(
+        settings, topic_config=topic_config, usage_tracker=usage_tracker
+    )
     transcriber = Transcriber(settings)
     forward_batcher = ForwardBatcher(bot=bot)
 
@@ -121,6 +137,8 @@ async def _start() -> None:
             bot=bot,
             session_manager=session_manager,
             tmux_manager=tmux_manager,
+            usage_tracker=usage_tracker,
+            pin_manager=pin_manager,
         )
 
     message_queue = MessageQueue(bot, session_manager, _process_queue_item)

@@ -57,6 +57,7 @@ from telegram_bot.core.types import ChannelKey
 
 if TYPE_CHECKING:
     from telegram_bot.core.services.topic_config import TopicConfig
+    from telegram_bot.core.services.usage_tracker import UsageTracker
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +150,11 @@ class SessionManager:
         self,
         settings: Settings,
         topic_config: TopicConfig | None = None,
+        usage_tracker: UsageTracker | None = None,
     ) -> None:
         self._settings = settings
         self._topic_config = topic_config
+        self._usage_tracker = usage_tracker
         self._sessions: dict[ChannelKey, SessionData] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
         self._msg_sessions: collections.OrderedDict[int, object] = collections.OrderedDict()
@@ -717,9 +720,12 @@ class SessionManager:
 
         stderr_task = asyncio.create_task(drain_stderr())
 
+        channel_key: ChannelKey = (session.chat_id, session.thread_id)
         try:
             result_text, new_session_id = await asyncio.wait_for(
-                self._read_stream(process, on_event, provider=session.engine),
+                self._read_stream(
+                    process, on_event, channel_key=channel_key, provider=session.engine
+                ),
                 timeout=self._settings.cc_query_timeout_sec,
             )
         except TimeoutError:
@@ -808,6 +814,8 @@ class SessionManager:
         self,
         process: asyncio.subprocess.Process,
         on_event: Callable[[StreamEvent], Awaitable[None] | None],
+        *,
+        channel_key: ChannelKey,
         provider: str = "claude",
     ) -> tuple[str, str | None]:
         """Read stream-json lines from process stdout, dispatch events.
@@ -870,6 +878,8 @@ class SessionManager:
                 except json.JSONDecodeError:
                     continue
                 event_type = data.get("type")
+                if self._usage_tracker is not None:
+                    self._usage_tracker.observe_event(channel_key, data)
                 events, new_sid = parse_cc_event(
                     data, active_agents, agent_last_progress, throttle_sec
                 )

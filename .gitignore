@@ -29,6 +29,7 @@ logs/
 # Runtime state
 session_mapping.json
 channel_sessions.json
+pinned_status.json
 tmux_sessions/
 data/
 .codex/.sync/
