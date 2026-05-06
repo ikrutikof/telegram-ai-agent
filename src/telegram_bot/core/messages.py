@@ -108,6 +108,26 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.engine_invalid": "Invalid engine",
         "ui.engine_not_in_forum": "⚠️ /engine works only in forum topics",
         "ui.engine_write_failed": "Failed to save engine settings",
+        "ui.model_picker_caption": (
+            "Model for <b>{engine}</b>: <b>{current}</b>\n\n"
+            "Pick a preset or type <code>/model &lt;name&gt;</code> with a"
+            " full model id (e.g. <code>/model claude-sonnet-4-6</code>)."
+            " <code>/model default</code> falls back to the provider's"
+            " baked-in default."
+        ),
+        "ui.model_default_button": "🔁 default",
+        "ui.model_default_label": "default",
+        "ui.model_changed": "Model: {model}",
+        "ui.model_changed_new_session": (
+            "Model: <b>{model}</b>.\n\nActive session was reset."
+            " The next message will start a new session."
+        ),
+        "ui.model_already": "Already: {model}",
+        "ui.model_invalid": (
+            "Invalid model. Allowed: alphanumerics, dot, underscore, colon, dash; up to 80 chars."
+        ),
+        "ui.model_not_in_forum": "⚠️ /model works only in forum topics",
+        "ui.model_write_failed": "Failed to save model, try again",
         "ui.tmux_started_engine": "🖥 New tmux session started with {engine}",
         "ui.reply_engine_switched": (
             "↪️ Reply target belongs to {engine}; switching this topic before resume."
@@ -122,6 +142,20 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.stream_mode_invalid": "Unknown mode",
         "ui.stream_mode_not_in_forum": "⚠️ /stream works only in forum topics.",
         "ui.stream_mode_write_failed": "Failed to save config",
+        "ui.permission_mode_picker_caption": (
+            "Permission mode for this topic: <b>{current}</b>\n\n"
+            "• <b>ask</b> — confirm every tool call\n"
+            "• <b>plan</b> — read-only planning, no edits or shell\n"
+            "• <b>auto-edit</b> — auto-accept file edits, ask for the rest\n"
+            "• <b>bypass</b> — skip every permission prompt"
+        ),
+        "ui.permission_mode_changed": "Permission mode: {mode}",
+        "ui.permission_mode_changed_pending_restart": (
+            "Permission mode saved as {mode}. Will apply when the tmux session is recreated."
+        ),
+        "ui.permission_mode_invalid": "Unknown permission mode",
+        "ui.permission_mode_not_in_forum": ("⚠️ Permission-mode picker works only in forum topics."),
+        "ui.permission_mode_write_failed": "Failed to save permission mode",
         "ui.session_switched": "🔄 session: {sid}",
         "ui.session_switched_engine": "🔄 {engine} session: {sid}",
         "ui.resume_picker_caption_hdr": "Sessions for <code>{cwd}</code>, page {page}/{total}",
@@ -164,6 +198,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.btn_new_chat": "New chat",
         "ui.btn_cancel": "Cancel ❌",
         "ui.btn_tui": "TUI 🖥",
+        "ui.btn_permission_mode": "🔐 Access",
         # --- CC content prefixes (injected into prompts) --------------
         "cc.voice_label": "Voice",
         "cc.videomessage_label": "Video message",
@@ -335,6 +370,26 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.engine_invalid": "Неизвестный движок",
         "ui.engine_not_in_forum": "⚠️ /engine работает только внутри форум-топиков",
         "ui.engine_write_failed": "Не удалось сохранить настройки движка",
+        "ui.model_picker_caption": (
+            "Модель для <b>{engine}</b>: <b>{current}</b>\n\n"
+            "Выбери пресет или введи <code>/model &lt;name&gt;</code> с"
+            " полным id модели (например <code>/model claude-sonnet-4-6</code>)."
+            " <code>/model default</code> вернёт дефолт провайдера."
+        ),
+        "ui.model_default_button": "🔁 дефолт",
+        "ui.model_default_label": "дефолт",
+        "ui.model_changed": "Модель: {model}",
+        "ui.model_changed_new_session": (
+            "Модель: <b>{model}</b>.\n\nАктивная сессия сброшена."
+            " Следующее сообщение запустит новую сессию."
+        ),
+        "ui.model_already": "Уже: {model}",
+        "ui.model_invalid": (
+            "Некорректная модель. Допустимо: латиница, цифры, точка,"
+            " подчёркивание, двоеточие, дефис; до 80 символов."
+        ),
+        "ui.model_not_in_forum": "⚠️ /model работает только в форум-топиках",
+        "ui.model_write_failed": "Не удалось сохранить модель, попробуй ещё раз",
         "ui.tmux_started_engine": "🖥 Создана новая tmux-сессия с {engine}",
         "ui.reply_engine_switched": ("↪️ Ответ ведёт в {engine}; переключаю топик перед resume."),
         "ui.stream_mode_picker_caption": (
@@ -347,6 +402,22 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.stream_mode_invalid": "Неизвестный режим",
         "ui.stream_mode_not_in_forum": "⚠️ /stream работает только внутри форум-топиков.",
         "ui.stream_mode_write_failed": "Не удалось записать конфиг",
+        "ui.permission_mode_picker_caption": (
+            "Режим доступа этого топика: <b>{current}</b>\n\n"
+            "• <b>ask</b> — спрашивать разрешение на каждый инструмент\n"
+            "• <b>plan</b> — только план, без правок и shell\n"
+            "• <b>auto-edit</b> — авто-применение правок, остальное спрашивать\n"
+            "• <b>bypass</b> — без всяких подтверждений (по умолчанию)"
+        ),
+        "ui.permission_mode_changed": "Режим доступа: {mode}",
+        "ui.permission_mode_changed_pending_restart": (
+            "Режим доступа сохранён ({mode}). Применится при пересоздании tmux-сессии."
+        ),
+        "ui.permission_mode_invalid": "Неизвестный режим доступа",
+        "ui.permission_mode_not_in_forum": (
+            "⚠️ Меню режима доступа работает только внутри форум-топиков."
+        ),
+        "ui.permission_mode_write_failed": "Не удалось сохранить режим доступа",
         "ui.session_switched": "🔄 сессия: {sid}",
         "ui.session_switched_engine": "🔄 сессия {engine}: {sid}",
         "ui.resume_picker_caption_hdr": "Сессии для <code>{cwd}</code>, страница {page}/{total}",
@@ -390,6 +461,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.btn_new_chat": "Новый чат",
         "ui.btn_cancel": "Отменить ❌",
         "ui.btn_tui": "TUI 🖥",
+        "ui.btn_permission_mode": "🔐 Доступ",
         # CC content prefixes are intentionally English-only — see MESSAGES["en"].
         # --- Queue messages -------------------------------------------
         "ui.queue_added_batch": "Добавлено в батч, он №{position} в очереди",

@@ -31,6 +31,9 @@ def topic_keyboard() -> ReplyKeyboardMarkup:
                 KeyboardButton(text=t("ui.btn_cancel")),
                 KeyboardButton(text=t("ui.btn_tui")),
             ],
+            [
+                KeyboardButton(text=t("ui.btn_permission_mode")),
+            ],
         ],
         is_persistent=True,
         resize_keyboard=True,
@@ -88,6 +91,100 @@ def exec_mode_keyboard(current: str | None = None) -> InlineKeyboardMarkup:
                     text=_label("tmux", t("ui.exec_mode_label_tmux")),
                     callback_data="exec_mode:tmux",
                 ),
+            ],
+        ],
+    )
+
+
+_DEFAULT_MODEL_TOKEN = "__default__"
+MODEL_PRESETS: dict[str, tuple[tuple[str, str], ...]] = {
+    "claude": (
+        ("sonnet", "Sonnet"),
+        ("opus", "Opus"),
+        ("haiku", "Haiku"),
+    ),
+    "codex": (
+        ("gpt-5", "GPT-5"),
+        ("gpt-5-mini", "GPT-5 mini"),
+        ("gpt-5-codex", "GPT-5 codex"),
+    ),
+}
+
+
+def model_keyboard(engine: str, current_model: str | None) -> InlineKeyboardMarkup:
+    """Provider-specific model picker with a default-fallback button.
+
+    The "default" button writes ``null`` to ``topic_config.json`` so the
+    provider falls back to its baked-in default. Currently active value
+    is marked with ✅; for unknown overrides (e.g. a full model id typed
+    via ``/model claude-sonnet-4-6``) no preset is checked.
+    """
+    presets = MODEL_PRESETS.get(engine, ())
+
+    def _label(value: str, text: str) -> str:
+        return f"✅ {text}" if current_model == value else text
+
+    def _default_label(text: str) -> str:
+        return f"✅ {text}" if current_model is None else text
+
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for value, label in presets:
+        row.append(
+            InlineKeyboardButton(
+                text=_label(value, label),
+                callback_data=f"model:{value}",
+            )
+        )
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=_default_label(t("ui.model_default_button")),
+                callback_data=f"model:{_DEFAULT_MODEL_TOKEN}",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+_PERMISSION_MODE_LABELS: tuple[tuple[str, str], ...] = (
+    ("default", "🔔 ask"),
+    ("plan", "📋 plan"),
+    ("acceptEdits", "✏️ auto-edit"),
+    ("bypassPermissions", "🔓 bypass"),
+)
+
+
+def permission_mode_keyboard(current: str | None = None) -> InlineKeyboardMarkup:
+    """Four-button picker for per-topic permission_mode.
+
+    Mirrors `claude --permission-mode <X>`. The currently active value is
+    marked with ✅ so the user sees what's on without re-reading the caption.
+    """
+
+    def _label(mode: str, text: str) -> str:
+        return f"✅ {text}" if current == mode else text
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=_label(value, label),
+                    callback_data=f"permission_mode:{value}",
+                )
+                for value, label in _PERMISSION_MODE_LABELS[:2]
+            ],
+            [
+                InlineKeyboardButton(
+                    text=_label(value, label),
+                    callback_data=f"permission_mode:{value}",
+                )
+                for value, label in _PERMISSION_MODE_LABELS[2:]
             ],
         ],
     )

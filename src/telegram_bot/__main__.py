@@ -30,6 +30,7 @@ from telegram_bot.core.services.bot_commands import setup_bot_commands
 from telegram_bot.core.services.claude import SessionManager
 from telegram_bot.core.services.message_queue import MessageQueue
 from telegram_bot.core.services.pin_manager import PinManager
+from telegram_bot.core.services.pin_refresher import PinRefresher
 from telegram_bot.core.services.tmux_manager import TmuxManager
 from telegram_bot.core.services.topic_config import TopicConfig
 from telegram_bot.core.services.transcriber import Transcriber
@@ -113,9 +114,11 @@ async def _start() -> None:
     )
     tmux_manager.wire_live_buffer(bot=bot, topic_config=topic_config)
     tmux_manager.restore_all()
-    usage_tracker = UsageTracker()
+    runtime_dir = Path(settings.session_mapping_path).parent
+    usage_tracker = UsageTracker(state_path=runtime_dir / "usage_state.json")
+    usage_tracker.load()
     pin_manager = PinManager(
-        state_path=Path(settings.session_mapping_path).parent / "pinned_status.json",
+        state_path=runtime_dir / "pinned_status.json",
     )
     session_manager = SessionManager(
         settings, topic_config=topic_config, usage_tracker=usage_tracker
@@ -189,14 +192,32 @@ async def _start() -> None:
 
     cleanup_task = asyncio.create_task(_periodic_tmp_cleanup())
 
+    def _resolve_topic_meta(channel_key: ChannelKey) -> tuple[str, str]:
+        # Topic settings are keyed by thread_id only; chat_id is implicit
+        # (single supergroup per deployment). For the chat root we fall
+        # back to defaults from TopicConfig.
+        _, thread_id = channel_key
+        topic = topic_config.get_topic(thread_id)
+        return topic.engine, topic.exec_mode
+
+    pin_refresher = PinRefresher(
+        bot=bot,
+        usage_tracker=usage_tracker,
+        pin_manager=pin_manager,
+        meta_resolver=_resolve_topic_meta,
+    )
+    pin_refresher.start()
+
     async def _on_shutdown() -> None:
         logger.info("Shutting down: cleaning up sessions...")
         cleanup_task.cancel()
+        await pin_refresher.stop()
         await forward_batcher.shutdown()
         await message_queue.shutdown()
         await session_manager.shutdown()
         session_manager.save_mapping()
         tmux_manager._save_state()
+        await usage_tracker.dump()
 
     dp.shutdown.register(_on_shutdown)
 

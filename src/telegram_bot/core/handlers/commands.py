@@ -25,6 +25,8 @@ from telegram_bot.core.keyboards import (
     _format_size,
     engine_keyboard,
     exec_mode_keyboard,
+    model_keyboard,
+    permission_mode_keyboard,
     resume_keyboard,
     stream_mode_keyboard,
     topic_keyboard,
@@ -43,8 +45,10 @@ from telegram_bot.core.services.resume_listing import (
 from telegram_bot.core.services.telegram_utils import send_html_with_fallback
 from telegram_bot.core.services.tmux_manager import TmuxManager
 from telegram_bot.core.services.topic_config import (
+    _MODEL_OVERRIDE_RE,
     _VALID_ENGINES,
     _VALID_EXEC_MODES,
+    _VALID_PERMISSION_MODES,
     _VALID_STREAM_MODES,
     TopicConfig,
 )
@@ -529,6 +533,135 @@ async def on_resume_cancel(callback: CallbackQuery, picker_store: PickerStore) -
     await callback.answer()
 
 
+# Cycle order for live Shift+Tab switching inside the Claude TUI:
+# default → acceptEdits → plan → default → ... `bypassPermissions` is a
+# startup-only flag (no key shortcut), so transitions in/out of it can only
+# be applied on the next tmux respawn.
+_PERMISSION_TUI_CYCLE: tuple[str, ...] = ("default", "acceptEdits", "plan")
+
+
+def _shift_tab_count(current: str, target: str) -> int | None:
+    """Return how many BTab presses move the TUI from `current` to `target`.
+
+    `None` means the transition cannot be done by key presses (one of the
+    sides is `bypassPermissions`, which has no TUI representation). Same
+    state returns 0 — caller can short-circuit.
+    """
+    if current not in _PERMISSION_TUI_CYCLE or target not in _PERMISSION_TUI_CYCLE:
+        return None
+    if current == target:
+        return 0
+    cycle_len = len(_PERMISSION_TUI_CYCLE)
+    src = _PERMISSION_TUI_CYCLE.index(current)
+    dst = _PERMISSION_TUI_CYCLE.index(target)
+    return (dst - src) % cycle_len
+
+
+async def _send_btab_to_tmux(session_name: str, count: int) -> bool:
+    """Issue `count` Shift+Tab presses to a live tmux pane. Best-effort."""
+    if count <= 0:
+        return True
+    proc = await asyncio.create_subprocess_exec(
+        "tmux",
+        "send-keys",
+        "-t",
+        session_name,
+        *(["BTab"] * count),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0:
+        logger.warning(
+            "permission_mode: tmux send-keys BTab*%d failed for %s: %s",
+            count,
+            session_name,
+            stderr.decode(errors="replace").strip(),
+        )
+        return False
+    return True
+
+
+@router.message(F.text == t("ui.btn_permission_mode"))
+async def handle_permission_mode_button(message: Message, topic_config: TopicConfig) -> None:
+    """Reply-keyboard shortcut: show the permission-mode picker."""
+    _, thread_id = channel_key(message)
+    if thread_id is None:
+        await message.answer(t("ui.permission_mode_not_in_forum"))
+        return
+    current = topic_config.get_topic(thread_id).permission_mode
+    await message.answer(
+        t("ui.permission_mode_picker_caption", current=current),
+        reply_markup=permission_mode_keyboard(current),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("permission_mode:"))
+async def on_permission_mode_click(
+    callback: CallbackQuery,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+) -> None:
+    """Apply a new permission_mode for the topic the picker was posted in.
+
+    Subprocess topics: write-only — the next `claude -p` picks it up.
+    Tmux topics: when the transition stays inside the (default,
+    acceptEdits, plan) cycle, send Shift+Tab to switch live; transitions
+    in/out of `bypassPermissions` are saved and applied on next respawn.
+    """
+    if callback.data is None or callback.message is None:
+        await callback.answer()
+        return
+    if isinstance(callback.message, InaccessibleMessage):
+        await callback.answer()
+        return
+    _, _, mode = callback.data.partition(":")
+    if mode not in _VALID_PERMISSION_MODES:
+        await callback.answer(t("ui.permission_mode_invalid"), show_alert=True)
+        return
+
+    thread_id = callback.message.message_thread_id
+    if thread_id is None:
+        await callback.answer(t("ui.permission_mode_not_in_forum"), show_alert=True)
+        return
+
+    chat_id = callback.message.chat.id
+    previous = topic_config.get_topic(thread_id).permission_mode
+    ok = await topic_config.update_permission_mode(thread_id, mode)  # type: ignore[arg-type]
+    if not ok:
+        await callback.answer(t("ui.permission_mode_write_failed"), show_alert=True)
+        return
+
+    pending_restart = False
+    if previous != mode:
+        key: ChannelKey = (chat_id, thread_id)
+        if tmux_manager.is_active(key):
+            steps = _shift_tab_count(previous, mode)
+            if steps is None:
+                pending_restart = True
+            elif steps > 0:
+                session_name = tmux_manager.get_session_name(key)
+                if session_name is not None:
+                    await _send_btab_to_tmux(session_name, steps)
+
+    try:
+        await callback.message.edit_text(
+            t("ui.permission_mode_picker_caption", current=mode),
+            reply_markup=permission_mode_keyboard(mode),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.debug("Failed to refresh permission_mode picker", exc_info=True)
+
+    toast_key = (
+        "ui.permission_mode_changed_pending_restart"
+        if pending_restart
+        else "ui.permission_mode_changed"
+    )
+    await callback.answer(t(toast_key, mode=mode))
+
+
 @router.message(Command("stream"))
 async def handle_stream_mode(message: Message, topic_config: TopicConfig) -> None:
     """Show a 3-button picker to switch stream_mode for the current topic."""
@@ -766,3 +899,188 @@ async def on_engine_click(
         logger.debug("Failed to refresh engine picker", exc_info=True)
     await callback.answer(t("ui.engine_changed", engine=engine_name))
     await callback.message.answer(t("ui.engine_changed_new_session", engine=engine_name))
+
+
+_MODEL_DEFAULT_TOKENS = frozenset({"default", "none", "reset", "unset", "__default__"})
+
+
+def _model_display(model: str | None) -> str:
+    """Human label shown in the picker caption / busy/changed toasts."""
+    if model is None:
+        return t("ui.model_default_label")
+    return model
+
+
+async def _apply_model_change(
+    *,
+    thread_id: int,
+    new_model: str | None,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+    session_manager: SessionManager,
+    key: ChannelKey,
+    user_id: int | None,
+) -> bool:
+    """Persist + reset side-effects for a model switch. Returns True on success.
+
+    Mirrors the engine path: write first (best effort, atomic) then drop
+    any live tmux pane and the cached subprocess session id so the next
+    user message starts fresh under the new model.
+    """
+    ok = await topic_config.update_model(thread_id, new_model)
+    if not ok:
+        return False
+    if tmux_manager.is_active(key):
+        await tmux_manager.kill(key)
+    await session_manager.clear_provider_session(key)
+    logger.info(
+        "model switched: user_id=%s thread_id=%s new_model=%s",
+        user_id,
+        thread_id,
+        new_model,
+    )
+    return True
+
+
+@router.message(Command("model"))
+async def handle_model_command(
+    message: Message,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+    message_queue: MessageQueue,
+    session_manager: SessionManager,
+) -> None:
+    """Show provider-specific model picker, or apply ``/model <name>`` directly."""
+    _, thread_id = channel_key(message)
+    if thread_id is None:
+        await message.answer(t("ui.model_not_in_forum"))
+        return
+
+    settings = topic_config.get_topic(thread_id)
+    text = message.text or ""
+    parts = text.split(maxsplit=1)
+
+    if len(parts) == 1:
+        await message.answer(
+            t(
+                "ui.model_picker_caption",
+                engine=engine_display_name(settings.engine),
+                current=_model_display(settings.model),
+            ),
+            reply_markup=model_keyboard(settings.engine, settings.model),
+            parse_mode="HTML",
+        )
+        return
+
+    arg = parts[1].strip()
+    key = (message.chat.id, thread_id)
+    if tmux_manager.is_processing(key) or message_queue.is_busy(key):
+        await message.answer(t("ui.exec_mode_busy"))
+        return
+
+    new_model: str | None
+    if arg.lower() in _MODEL_DEFAULT_TOKENS:
+        new_model = None
+    elif _MODEL_OVERRIDE_RE.fullmatch(arg):
+        new_model = arg
+    else:
+        await message.answer(t("ui.model_invalid"))
+        return
+
+    if new_model == settings.model:
+        await message.answer(t("ui.model_already", model=_model_display(new_model)))
+        return
+
+    user_id = message.from_user.id if message.from_user else None
+    ok = await _apply_model_change(
+        thread_id=thread_id,
+        new_model=new_model,
+        topic_config=topic_config,
+        tmux_manager=tmux_manager,
+        session_manager=session_manager,
+        key=key,
+        user_id=user_id,
+    )
+    if not ok:
+        await message.answer(t("ui.model_write_failed"))
+        return
+
+    await message.answer(
+        t("ui.model_changed_new_session", model=_model_display(new_model)),
+        parse_mode="HTML",
+    )
+
+
+@router.callback_query(F.data.startswith("model:"))
+async def on_model_click(
+    callback: CallbackQuery,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+    message_queue: MessageQueue,
+    session_manager: SessionManager,
+) -> None:
+    """Apply model change from the picker buttons."""
+    if callback.data is None or callback.message is None:
+        await callback.answer()
+        return
+    if isinstance(callback.message, InaccessibleMessage):
+        await callback.answer()
+        return
+
+    _, _, raw_value = callback.data.partition(":")
+    thread_id = callback.message.message_thread_id
+    if thread_id is None:
+        await callback.answer(t("ui.model_not_in_forum"), show_alert=True)
+        return
+    key = (callback.message.chat.id, thread_id)
+    settings = topic_config.get_topic(thread_id)
+
+    if tmux_manager.is_processing(key) or message_queue.is_busy(key):
+        await callback.answer(t("ui.exec_mode_busy"), show_alert=True)
+        return
+
+    new_model: str | None
+    if raw_value in _MODEL_DEFAULT_TOKENS:
+        new_model = None
+    elif _MODEL_OVERRIDE_RE.fullmatch(raw_value):
+        new_model = raw_value
+    else:
+        await callback.answer(t("ui.model_invalid"), show_alert=True)
+        return
+
+    if new_model == settings.model:
+        await callback.answer(t("ui.model_already", model=_model_display(new_model)))
+        return
+
+    user_id = callback.from_user.id if callback.from_user else None
+    ok = await _apply_model_change(
+        thread_id=thread_id,
+        new_model=new_model,
+        topic_config=topic_config,
+        tmux_manager=tmux_manager,
+        session_manager=session_manager,
+        key=key,
+        user_id=user_id,
+    )
+    if not ok:
+        await callback.answer(t("ui.model_write_failed"), show_alert=True)
+        return
+
+    label = _model_display(new_model)
+    try:
+        await callback.message.edit_text(
+            t(
+                "ui.model_picker_caption",
+                engine=engine_display_name(settings.engine),
+                current=label,
+            ),
+            reply_markup=model_keyboard(settings.engine, new_model),
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.debug("Failed to refresh model picker", exc_info=True)
+    await callback.answer(t("ui.model_changed", model=label))
+    await callback.message.answer(
+        t("ui.model_changed_new_session", model=label),
+        parse_mode="HTML",
+    )

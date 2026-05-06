@@ -358,6 +358,17 @@ class SessionManager:
         session.last_activity = 0.0
         session.cancelled = False
 
+    def _resolve_permission_mode(self, thread_id: int | None) -> str:
+        """Return effective `--permission-mode` for this thread.
+
+        Falls back to `bypassPermissions` (the historical default) when no
+        topic_config is wired or the topic has no override. Picker writes
+        land here on every call because TopicConfig reloads on mtime change.
+        """
+        if self._topic_config is None or thread_id is None:
+            return "bypassPermissions"
+        return self._topic_config.get_topic(thread_id).permission_mode
+
     def _build_command(
         self,
         prompt: str,
@@ -369,18 +380,25 @@ class SessionManager:
     ) -> list[str]:
         """Build claude CLI command with mode-specific prompts, tools, and mcp-config."""
         mcp_path = mcp_config or str(Path(self._settings.project_root) / ".mcp.bot.json")
+        permission_mode = self._resolve_permission_mode(thread_id)
+        # plan mode needs the EnterPlanMode tool unblocked; for the rest we
+        # keep blocking it (legacy behavior — cuts noise in non-plan flows).
+        disallowed = (
+            "AskUserQuestion,TeamCreate"
+            if permission_mode == "plan"
+            else "AskUserQuestion,EnterPlanMode,TeamCreate"
+        )
         base = [
             "claude",
             "--output-format",
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "bypassPermissions",
+            permission_mode,
             "--allowedTools",
             self._mode_tools[mode],
             "--disallowedTools",
-            # TeamCreate blocked: CC subprocess bug #29293
-            "AskUserQuestion,EnterPlanMode,TeamCreate",
+            disallowed,
             "--max-turns",
             str(self._settings.cc_max_turns),
         ]
@@ -497,6 +515,7 @@ class SessionManager:
         *,
         session_id_new: str | None = None,
         resume_session_id: str | None = None,
+        thread_id: int | None = None,
     ) -> list[str]:
         """Build CC TUI startup args for persistent tmux session.
 
@@ -520,10 +539,12 @@ class SessionManager:
         `--session-id` worked for both semantics; that assumption was wrong
         and broke `switch_session` and `restore_all` resurrect.
 
-        `--dangerously-skip-permissions` is mandatory for TUI mode so that
-        no hardcoded `.claude/` permission dialog can trap the CC process
-        behind a confirmation prompt — relevant for agent-team subagents and
-        any MCP tool that touches protected paths.
+        Permission handling: tmux startup uses `--permission-mode <X>` from
+        topic_config (default `bypassPermissions` == legacy
+        `--dangerously-skip-permissions`). Live switching between modes goes
+        through tmux send-keys (Shift+Tab cycles default → acceptEdits → plan
+        in the TUI). `bypassPermissions` is a startup-only flag, so picking
+        it on a live session schedules a respawn rather than a key press.
         """
         # Match the guard to the downstream selector: both use `is None`
         # semantics, so an accidental empty-string argument can't slip past
@@ -539,10 +560,20 @@ class SessionManager:
         else:
             assert resume_session_id is not None  # narrowing for mypy
             session_flag = ["--resume", resume_session_id]
+        permission_mode = self._resolve_permission_mode(thread_id)
+        # `--permission-mode bypassPermissions` is the spelled-out form of the
+        # legacy `--dangerously-skip-permissions` flag; CC accepts it on TUI
+        # startup the same way.
+        permission_flag = ["--permission-mode", permission_mode]
+        # plan mode needs EnterPlanMode unblocked, otherwise we keep blocking
+        # it (matches subprocess flow).
+        disallowed = (
+            "AskUserQuestion" if permission_mode == "plan" else "AskUserQuestion,EnterPlanMode"
+        )
         cmd = [
             "claude",
             *session_flag,
-            "--dangerously-skip-permissions",
+            *permission_flag,
             # in-process keeps only the team lead visible in the tmux window
             # (no split panes per teammate). Required because the bot pipes
             # through `tmux send-keys`/`capture-pane` without a pane index —
@@ -553,7 +584,7 @@ class SessionManager:
             self._mode_tools[mode],
             "--disallowedTools",
             # tmux mode: TeamCreate enabled for agent teams
-            "AskUserQuestion,EnterPlanMode",
+            disallowed,
             "--max-turns",
             str(self._settings.cc_max_turns),
         ]

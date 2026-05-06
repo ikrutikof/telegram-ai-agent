@@ -68,6 +68,11 @@ _MODE_TOOLS: dict[str, str] = {
     "free": FREE_MODE_TOOLS,
     "project": PROJECT_MODE_TOOLS,
     "blog": BLOG_MODE_TOOLS,
+    "dispatcher": FREE_MODE_TOOLS,
+    "backend": FREE_MODE_TOOLS,
+    "frontend": FREE_MODE_TOOLS,
+    "biggeek-hub": FREE_MODE_TOOLS,
+    "macov-net": FREE_MODE_TOOLS,
 }
 
 # prompts/ content is looked up per call with an mtime-cached scan, so a new

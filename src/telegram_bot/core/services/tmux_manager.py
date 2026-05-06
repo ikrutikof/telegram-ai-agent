@@ -463,6 +463,7 @@ class TmuxManager:
                 mode=mode,
                 mcp_config=mcp_config,
                 resume_session_id=resume_session_id,
+                thread_id=channel_key[1],
             )
             # Seek past all events already in the transcript — they were
             # delivered to Telegram in the previous run. offset=0 would
@@ -474,6 +475,7 @@ class TmuxManager:
                 mode=mode,
                 mcp_config=mcp_config,
                 session_id_new=session_id,
+                thread_id=channel_key[1],
             )
             initial_offset = 0
 
@@ -1513,12 +1515,42 @@ class TmuxManager:
         prompt: str,
     ) -> bool:
         session_name = state.session_name
+
+        # First user-message in a freshly-spawned TUI session: prepend the
+        # mode-specific role prompt + telegram-context block. Subprocess flow
+        # does this in claude.py:_build_command, but TUI startup args carry
+        # neither — without this hook, prompts/<mode>.md never reaches the
+        # model in tmux sessions and the role is silently dropped.
+        if state.first_message_pending:
+            from telegram_bot.core.services.cc_modes import _get_mode_prompt
+
+            chat_id, thread_id = channel_key
+            tg_lines = [f"chat_id: {chat_id}"]
+            if thread_id is not None:
+                tg_lines.append(f"thread_id: {thread_id}")
+            tg_context = (
+                "\n<telegram-context>\n" + "\n".join(tg_lines) + "\n</telegram-context>\n\n"
+            )
+            role_prefix = _get_mode_prompt(state.mode) + tg_context
+            prompt = role_prefix + prompt
+            state.first_message_pending = False
+            self._save_state()
+            logger.info(
+                "TUI_IO: send_direct injected role prefix mode=%s session=%s prefix_len=%d",
+                state.mode,
+                session_name,
+                len(role_prefix),
+            )
+
         logger.info("TUI_IO: send_direct session=%s len=%d", session_name, len(prompt))
 
         # Reuses the shared safe-send helper; on False the modal alert was
         # already posted. Setting the processing flag happens AFTER verify
         # so that a modal-blocked send doesn't leave `/mode` picker busy.
         if not await self._safe_send_and_enter(channel_key, state, prompt):
+            # Roll the flag back so a retry actually re-injects the prefix.
+            state.first_message_pending = True
+            self._save_state()
             return False
 
         # Enter was delivered — flag must be set for the tail loop / busy
@@ -1851,10 +1883,37 @@ class TmuxManager:
                 # "Thinking..." indicator while the result is still mid-post.
                 self._is_processing[channel_key] = False
 
+        prefix_injected = False
         try:
             async with self._get_channel_lock(channel_key):
                 state = self._sessions[channel_key]
                 self._is_processing[channel_key] = True
+
+                # First user-message in a freshly-spawned TUI session: prepend
+                # the mode-specific role prompt + telegram-context block. See
+                # `_send_direct_locked` for the equivalent hook on direct path.
+                if state.first_message_pending:
+                    from telegram_bot.core.services.cc_modes import _get_mode_prompt
+
+                    chat_id, thread_id = channel_key
+                    tg_lines = [f"chat_id: {chat_id}"]
+                    if thread_id is not None:
+                        tg_lines.append(f"thread_id: {thread_id}")
+                    tg_context = (
+                        "\n<telegram-context>\n" + "\n".join(tg_lines) + "\n</telegram-context>\n\n"
+                    )
+                    role_prefix = _get_mode_prompt(state.mode) + tg_context
+                    prompt = role_prefix + prompt
+                    state.first_message_pending = False
+                    prefix_injected = True
+                    self._save_state()
+                    logger.info(
+                        "TUI_IO: send_stream injected role prefix mode=%s session=%s prefix_len=%d",
+                        state.mode,
+                        state.session_name,
+                        len(role_prefix),
+                    )
+
                 logger.info(
                     "TUI_IO: send_stream session=%s len=%d",
                     state.session_name,
@@ -1871,6 +1930,11 @@ class TmuxManager:
                 delivered = await self._safe_send_and_enter(channel_key, state, prompt)
                 if not delivered:
                     # _safe_send_and_enter posted an alert; do not start tail.
+                    # Roll back first_message_pending so a retry re-injects the
+                    # role-prompt prefix instead of silently sending without it.
+                    if prefix_injected:
+                        state.first_message_pending = True
+                        self._save_state()
                     return ""
 
                 if state.provider == "codex" and not state.transcript_path:
@@ -2028,11 +2092,15 @@ class TmuxManager:
                 mode=state.mode,
                 mcp_config=state.mcp_config,
                 session_id_new=new_session_id,
+                thread_id=channel_key[1],
             )
             state.session_id = new_session_id
             state.transcript_path = None
 
         state.offset = 0
+        # /new and /clear respawn — the next user message must re-inject the
+        # role prompt prefix because conversation history has been wiped.
+        state.first_message_pending = True
         self._save_state()
         try:
             await self._spawn_tmux(
@@ -2131,6 +2199,7 @@ class TmuxManager:
                 mode=state.mode,
                 mcp_config=state.mcp_config,
                 resume_session_id=new_session_id,
+                thread_id=channel_key[1],
             )
         try:
             await self._spawn_tmux(
@@ -2257,6 +2326,7 @@ class TmuxManager:
                 mcp_config=runtime_for_resume.mcp_config,
                 model=runtime.model,
                 session_manager=session_manager,
+                thread_id=channel_key[1],
             )
             try:
                 await self._spawn_tmux(

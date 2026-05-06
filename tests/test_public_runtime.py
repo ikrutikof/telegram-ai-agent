@@ -106,6 +106,7 @@ def test_topic_config_parses_public_runtime_fields(tmp_path: Path) -> None:
                         "stream_mode": "minimal",
                         "exec_mode": "tmux",
                         "engine": "codex",
+                        "permission_mode": "plan",
                     }
                 }
             }
@@ -122,6 +123,82 @@ def test_topic_config_parses_public_runtime_fields(tmp_path: Path) -> None:
     assert topic.stream_mode == "minimal"
     assert topic.exec_mode == "tmux"
     assert topic.engine == "codex"
+    assert topic.permission_mode == "plan"
+
+
+def test_topic_config_invalid_permission_mode_falls_back(tmp_path: Path) -> None:
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "1": {
+                        "name": "X",
+                        "type": "assistant",
+                        "mode": "free",
+                        "permission_mode": "totally-bogus",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    topic = TopicConfig(str(config_path), ".").get_topic(1)
+
+    assert topic.permission_mode == "bypassPermissions"
+
+
+def test_topic_config_default_permission_mode_for_unconfigured_topic(tmp_path: Path) -> None:
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(json.dumps({"topics": {}}), encoding="utf-8")
+
+    topic = TopicConfig(str(config_path), ".").get_topic(999)
+
+    assert topic.permission_mode == "bypassPermissions"
+
+
+def test_update_permission_mode_persists(tmp_path: Path) -> None:
+    import asyncio
+
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(json.dumps({"topics": {}}), encoding="utf-8")
+    config = TopicConfig(str(config_path), ".")
+
+    ok = asyncio.run(config.update_permission_mode(7, "acceptEdits"))
+    assert ok is True
+
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    assert raw["topics"]["7"]["permission_mode"] == "acceptEdits"
+    assert config.get_topic(7).permission_mode == "acceptEdits"
+
+
+def test_update_permission_mode_rejects_invalid(tmp_path: Path) -> None:
+    import asyncio
+
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(json.dumps({"topics": {}}), encoding="utf-8")
+    config = TopicConfig(str(config_path), ".")
+
+    ok = asyncio.run(config.update_permission_mode(7, "garbage"))  # type: ignore[arg-type]
+    assert ok is False
+
+
+def test_shift_tab_count_within_tui_cycle() -> None:
+    from telegram_bot.core.handlers.commands import _shift_tab_count
+
+    assert _shift_tab_count("default", "default") == 0
+    assert _shift_tab_count("default", "acceptEdits") == 1
+    assert _shift_tab_count("default", "plan") == 2
+    assert _shift_tab_count("plan", "default") == 1
+    assert _shift_tab_count("acceptEdits", "default") == 2
+
+
+def test_shift_tab_count_bypass_requires_respawn() -> None:
+    from telegram_bot.core.handlers.commands import _shift_tab_count
+
+    assert _shift_tab_count("bypassPermissions", "plan") is None
+    assert _shift_tab_count("default", "bypassPermissions") is None
 
 
 def test_codex_provider_parser_smoke() -> None:
@@ -136,6 +213,8 @@ def test_public_command_handlers_are_wired() -> None:
     assert commands.handle_stream_mode is not None
     assert commands.handle_mode_command is not None
     assert commands.handle_engine_command is not None
+    assert commands.handle_model_command is not None
+    assert commands.on_model_click is not None
     assert handle_tail_command is not None
 
 
@@ -145,8 +224,46 @@ def test_public_bot_command_menu_is_public_only() -> None:
     assert "clear" in command_names
     assert "tui" in command_names
     assert "tail" in command_names
+    assert "model" in command_names
     assert "new" not in command_names
     assert "day" not in command_names
+
+
+def test_model_is_bot_reserved_command() -> None:
+    """Routing must intercept /model so the bot owns the picker (not the TUI)."""
+    from telegram_bot.core.tui.routing import BOT_RESERVED_COMMANDS, route_slash_command
+
+    assert "/model" in BOT_RESERVED_COMMANDS
+    assert route_slash_command("/model") == "bot"
+    assert route_slash_command("/model sonnet") == "bot"
+    # /modes (hypothetical typo) must not collide with /mode.
+    assert route_slash_command("/modes") == "tui"
+
+
+def test_model_keyboard_marks_current_and_provider_specific() -> None:
+    """Picker shows engine-specific presets and ✅ on the active value."""
+    from telegram_bot.core.keyboards import MODEL_PRESETS, model_keyboard
+
+    claude_kb = model_keyboard("claude", "opus")
+    labels = [btn.text for row in claude_kb.inline_keyboard for btn in row]
+    assert any(label.startswith("✅") and "Opus" in label for label in labels)
+    assert all("GPT" not in label for label in labels)
+
+    codex_kb = model_keyboard("codex", None)
+    codex_callbacks = {btn.callback_data for row in codex_kb.inline_keyboard for btn in row}
+    for value, _label in MODEL_PRESETS["codex"]:
+        assert f"model:{value}" in codex_callbacks
+    # default must be checked when current is None
+    default_btn = codex_kb.inline_keyboard[-1][0]
+    assert default_btn.text.startswith("✅")
+    assert default_btn.callback_data == "model:__default__"
+
+
+def test_model_default_tokens_normalize_to_none() -> None:
+    """`/model default|none|reset|unset` must clear the override."""
+    from telegram_bot.core.handlers.commands import _MODEL_DEFAULT_TOKENS
+
+    assert {"default", "none", "reset", "unset", "__default__"} <= _MODEL_DEFAULT_TOKENS
 
 
 def test_public_start_registers_bot_commands() -> None:

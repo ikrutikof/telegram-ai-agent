@@ -41,6 +41,15 @@ _DEFAULT_EXEC_MODE: ExecMode = "subprocess"
 Engine = Literal["claude", "codex"]
 _VALID_ENGINES: set[str] = {"claude", "codex"}
 _DEFAULT_ENGINE: Engine = "claude"
+
+# permission_mode mirrors `claude --permission-mode <X>`:
+#   default          — TUI/CLI asks for tool-use permission as before
+#   plan             — read-only planning, no edits/bash
+#   acceptEdits      — auto-accept file edits, still prompt for the rest
+#   bypassPermissions — skip all permission prompts (== --dangerously-skip-permissions)
+PermissionMode = Literal["default", "plan", "acceptEdits", "bypassPermissions"]
+_VALID_PERMISSION_MODES: set[str] = {"default", "plan", "acceptEdits", "bypassPermissions"}
+_DEFAULT_PERMISSION_MODE: PermissionMode = "bypassPermissions"
 _MODEL_OVERRIDE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 _CORE_PROMPT_MODES: set[str] = {"task", "knowledge", "free", "project", "blog"}
 
@@ -82,6 +91,7 @@ class TopicSettings:
     exec_mode: ExecMode = _DEFAULT_EXEC_MODE
     engine: Engine = _DEFAULT_ENGINE
     model: str | None = None
+    permission_mode: PermissionMode = _DEFAULT_PERMISSION_MODE
 
 
 def _default_topic() -> TopicSettings:
@@ -93,6 +103,7 @@ def _default_topic() -> TopicSettings:
         mcp_config=None,
         stream_mode=_DEFAULT_STREAM_MODE,
         exec_mode=_DEFAULT_EXEC_MODE,
+        permission_mode=_DEFAULT_PERMISSION_MODE,
     )
 
 
@@ -269,6 +280,21 @@ class TopicConfig:
                 if isinstance(raw_model, str) and raw_model.strip() and model is None:
                     logger.warning("Invalid model %r for topic %d, dropping", raw_model, thread_id)
 
+                raw_permission_mode = value.get("permission_mode", _DEFAULT_PERMISSION_MODE)
+                if (
+                    not isinstance(raw_permission_mode, str)
+                    or raw_permission_mode not in _VALID_PERMISSION_MODES
+                ):
+                    logger.warning(
+                        "Invalid permission_mode %r for topic %d, falling back to %r",
+                        raw_permission_mode,
+                        thread_id,
+                        _DEFAULT_PERMISSION_MODE,
+                    )
+                    permission_mode: PermissionMode = _DEFAULT_PERMISSION_MODE
+                else:
+                    permission_mode = raw_permission_mode  # type: ignore[assignment]
+
                 topics[thread_id] = TopicSettings(
                     name=name,
                     type=topic_type,
@@ -279,6 +305,7 @@ class TopicConfig:
                     exec_mode=exec_mode,
                     engine=engine,
                     model=model,
+                    permission_mode=permission_mode,
                 )
 
         # Parse routing
@@ -466,6 +493,18 @@ class TopicConfig:
             thread_id=thread_id,
             values={"engine": engine, "model": normalized},
             log_label="update_engine_model",
+        )
+
+    async def update_permission_mode(self, thread_id: int, mode: PermissionMode) -> bool:
+        """Persist a new permission_mode for one topic. Returns False on bad input."""
+        if mode not in _VALID_PERMISSION_MODES:
+            logger.warning("update_permission_mode: invalid mode %r", mode)
+            return False
+        return await self._update_topic_field(
+            thread_id=thread_id,
+            field_name="permission_mode",
+            value=mode,
+            log_label="update_permission_mode",
         )
 
     async def update_engine_model_exec_mode(

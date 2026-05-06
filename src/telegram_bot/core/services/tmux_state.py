@@ -45,6 +45,7 @@ class TmuxSessionState:
     model: str | None = None
     transcript_path: str | None = None
     base_mcp_config: str | None = None
+    first_message_pending: bool = True
 
 
 def _normalize_state_dict(data: dict[str, Any]) -> dict[str, Any]:
@@ -65,6 +66,11 @@ def _normalize_state_dict(data: dict[str, Any]) -> dict[str, Any]:
     normalized.setdefault("model", None)
     normalized.setdefault("transcript_path", None)
     normalized.setdefault("base_mcp_config", normalized.get("mcp_config"))
+    # Legacy state entries are sessions that already received their first user
+    # message — they live in `--resume` flow now, so the role-prompt prefix
+    # must NOT be re-injected. Default to False on absent key; new TUI spawns
+    # explicitly set True via the dataclass default.
+    normalized.setdefault("first_message_pending", False)
     return normalized
 
 

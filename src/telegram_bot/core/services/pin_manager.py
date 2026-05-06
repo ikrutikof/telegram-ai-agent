@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 
 # Telegram allows ~1 message edit per second sustained — be conservative.
 _MIN_EDIT_INTERVAL_SEC = 1.5
+# Per-chat ceiling: Telegram's documented limit is roughly 1 message/second
+# per chat. With 30+ topics in the same supergroup, the per-record throttle
+# is not enough — without a per-chat gate, a single refresher tick can queue
+# 30 edits into one chat in <2 s and trigger 429 storms.
+_MIN_CHAT_INTERVAL_SEC = 1.2
 
 
 @dataclass
@@ -35,14 +40,35 @@ class _PinnedRecord:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
+@dataclass
+class _ChatGate:
+    """Per-chat serialization + last-edit timestamp + 429 backoff window."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_edit_ts: float = 0.0
+    backoff_until: float = 0.0
+
+
 class PinManager:
     """Owns one pinned status message per (chat_id, thread_id) channel."""
 
     def __init__(self, state_path: Path) -> None:
         self._state_path = state_path
         self._records: dict[ChannelKey, _PinnedRecord] = {}
+        self._chat_gates: dict[int, _ChatGate] = {}
         self._save_lock = asyncio.Lock()
         self._load_state()
+
+    def known_keys(self) -> set[ChannelKey]:
+        """Snapshot of all channel keys currently tracked (safe to iterate)."""
+        return set(self._records.keys())
+
+    def _gate_for(self, chat_id: int) -> _ChatGate:
+        gate = self._chat_gates.get(chat_id)
+        if gate is None:
+            gate = _ChatGate()
+            self._chat_gates[chat_id] = gate
+        return gate
 
     def _load_state(self) -> None:
         if not self._state_path.exists():
@@ -72,15 +98,18 @@ class PinManager:
             }
             try:
                 self._state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
                 fd = os.open(
-                    str(self._state_path),
+                    str(tmp_path),
                     os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
                     0o600,
                 )
                 try:
                     os.write(fd, json.dumps(payload).encode())
+                    os.fsync(fd)
                 finally:
                     os.close(fd)
+                os.replace(tmp_path, self._state_path)
                 os.chmod(self._state_path, 0o600)
             except OSError:
                 logger.warning("Failed to save %s", self._state_path, exc_info=True)
@@ -106,50 +135,71 @@ class PinManager:
             rec = _PinnedRecord(message_id=0)
             self._records[channel_key] = rec
 
+        gate = self._gate_for(chat_id)
         async with rec.lock:
             now = time.monotonic()
             if rec.message_id and rec.last_text == text:
                 return
             if rec.message_id and (now - rec.last_edit_ts) < _MIN_EDIT_INTERVAL_SEC:
                 return
-
-            try:
-                if rec.message_id == 0:
-                    await self._create_and_pin(bot, chat_id, thread_id, text, rec)
-                else:
-                    await self._edit(bot, chat_id, rec, text)
-            except TelegramRetryAfter as exc:
-                logger.info(
-                    "PinManager rate limited, retry_after=%ss for channel %s",
-                    exc.retry_after,
-                    channel_key,
-                )
+            # Cheap fast-path check before grabbing the per-chat lock —
+            # avoids serializing on the chat gate just to bail out.
+            if now < gate.backoff_until:
                 return
-            except TelegramBadRequest as exc:
-                # Stale message_id — message was deleted by user. Recreate.
-                if "message to edit not found" in str(exc).lower():
-                    logger.info("Pinned message gone for %s, recreating", channel_key)
-                    rec.message_id = 0
-                    rec.last_text = ""
-                    try:
-                        await self._create_and_pin(bot, chat_id, thread_id, text, rec)
-                    except (TelegramBadRequest, TelegramRetryAfter):
-                        logger.warning(
-                            "PinManager recreate failed for %s",
-                            channel_key,
-                            exc_info=True,
-                        )
-                        return
-                elif "message is not modified" in str(exc).lower():
-                    rec.last_text = text
-                    rec.last_edit_ts = now
-                    return
-                else:
-                    logger.warning("PinManager edit/pin failed for %s: %s", channel_key, exc)
-                    return
 
-            rec.last_text = text
-            rec.last_edit_ts = now
+            async with gate.lock:
+                # Re-check after acquiring chat-wide lock: another thread
+                # in this chat may have just edited.
+                now = time.monotonic()
+                if now < gate.backoff_until:
+                    return
+                wait = _MIN_CHAT_INTERVAL_SEC - (now - gate.last_edit_ts)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+
+                try:
+                    if rec.message_id == 0:
+                        await self._create_and_pin(bot, chat_id, thread_id, text, rec)
+                    else:
+                        await self._edit(bot, chat_id, rec, text)
+                except TelegramRetryAfter as exc:
+                    # Telegram-imposed cool-down — back off this whole chat
+                    # so the refresher doesn't keep hammering.
+                    gate.backoff_until = time.monotonic() + float(exc.retry_after)
+                    logger.info(
+                        "PinManager 429 in chat %s, backoff %ss",
+                        chat_id,
+                        exc.retry_after,
+                    )
+                    return
+                except TelegramBadRequest as exc:
+                    # Stale message_id — message was deleted by user. Recreate.
+                    if "message to edit not found" in str(exc).lower():
+                        logger.info("Pinned message gone for %s, recreating", channel_key)
+                        rec.message_id = 0
+                        rec.last_text = ""
+                        try:
+                            await self._create_and_pin(bot, chat_id, thread_id, text, rec)
+                        except (TelegramBadRequest, TelegramRetryAfter):
+                            logger.warning(
+                                "PinManager recreate failed for %s",
+                                channel_key,
+                                exc_info=True,
+                            )
+                            return
+                    elif "message is not modified" in str(exc).lower():
+                        rec.last_text = text
+                        rec.last_edit_ts = time.monotonic()
+                        gate.last_edit_ts = time.monotonic()
+                        return
+                    else:
+                        logger.warning("PinManager edit/pin failed for %s: %s", channel_key, exc)
+                        return
+
+                stamp = time.monotonic()
+                rec.last_text = text
+                rec.last_edit_ts = stamp
+                gate.last_edit_ts = stamp
         await self._save_state()
 
     async def _create_and_pin(
