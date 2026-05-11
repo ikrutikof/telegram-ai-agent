@@ -59,6 +59,24 @@ def test_public_prompt_modes_are_available() -> None:
     assert cc_modes._get_mode_prompt("task") == (prompts_dir / "task-manager.md").read_text()
 
 
+def test_private_prompts_overlay(monkeypatch, tmp_path: Path) -> None:
+    """A private overlay dir replaces same-name public prompts and adds new modes."""
+    overlay = tmp_path / "private-prompts"
+    overlay.mkdir()
+    (overlay / "default.md").write_text("PRIVATE OVERRIDE")
+    (overlay / "dispatcher.md").write_text("PRIVATE DISPATCHER")
+
+    monkeypatch.setattr(cc_modes, "_PRIVATE_PROMPTS_DIR", overlay)
+    monkeypatch.setattr(cc_modes, "_mode_prompts_cache", ((), {}))
+
+    # "free" falls back to default.md when free.md is missing — overlay wins.
+    assert cc_modes._get_mode_prompt("free") == "PRIVATE OVERRIDE"  # type: ignore[arg-type]
+    # New mode introduced only by the overlay is discovered via the scan cache.
+    assert cc_modes._mode_prompts_cache[1].get("dispatcher") == "PRIVATE DISPATCHER"
+    # Public-only files remain readable.
+    assert "task-manager" in cc_modes._mode_prompts_cache[1]
+
+
 def test_public_prompt_modes_have_bot_mcp_tools() -> None:
     required = {
         "mcp__bot__send_message",

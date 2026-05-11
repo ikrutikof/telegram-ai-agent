@@ -7,14 +7,38 @@ assistant-specific MCP tools are attached at runtime via
 Prompts live in `src/telegram_bot/prompts/<mode>.md` and are re-read
 per-call with an mtime cache, so a prompt change lands without a bot
 restart.
+
+A private directory can be layered on top via the ``BOT_PRIVATE_PROMPTS_DIR``
+environment variable. Files with the same name override their public
+counterparts and additional `<mode>.md` files extend the available mode set.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent / "prompts"
+
+
+def _resolve_private_prompts_dir() -> Path | None:
+    raw = os.environ.get("BOT_PRIVATE_PROMPTS_DIR")
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_dir() else None
+
+
+_PRIVATE_PROMPTS_DIR = _resolve_private_prompts_dir()
+
+
+def _prompt_dirs() -> tuple[Path, ...]:
+    """Return prompt dirs in lookup order: private overlay first, then public."""
+    if _PRIVATE_PROMPTS_DIR is not None:
+        return (_PRIVATE_PROMPTS_DIR, _PROMPTS_DIR)
+    return (_PROMPTS_DIR,)
+
 
 _MODE_PROMPT_FALLBACKS: dict[str, tuple[str, ...]] = {
     "task": ("task.md", "task-manager.md", "default.md"),
@@ -26,13 +50,16 @@ _MODE_PROMPT_FALLBACKS: dict[str, tuple[str, ...]] = {
 
 
 def _read_prompt_with_fallback(mode: str) -> str:
-    """Read the mode prompt, falling back to public generic prompt names."""
+    """Read the mode prompt, falling back to public generic prompt names.
+
+    Private overlay dir is searched first for each candidate filename.
+    """
     for filename in _MODE_PROMPT_FALLBACKS[mode]:
-        path = _PROMPTS_DIR / filename
-        try:
-            return path.read_text()
-        except FileNotFoundError:
-            continue
+        for base in _prompt_dirs():
+            try:
+                return (base / filename).read_text()
+            except FileNotFoundError:
+                continue
     return ""
 
 
@@ -77,23 +104,33 @@ _MODE_TOOLS: dict[str, str] = {
 
 # prompts/ content is looked up per call with an mtime-cached scan, so a new
 # prompts/<mode>.md dropped at runtime is picked up without a bot restart.
-_mode_prompts_cache: tuple[int, dict[str, str]] = (-1, {})
+# Cache key is a tuple of mtimes across all active dirs (public + optional
+# private overlay) so adding a file in either dir invalidates the cache.
+_mode_prompts_cache: tuple[tuple[int, ...], dict[str, str]] = ((), {})
+
+
+def _scan_prompts() -> dict[str, str]:
+    """Merge prompts from public + private dirs. Private wins on collisions."""
+    merged: dict[str, str] = {}
+    for base in reversed(_prompt_dirs()):
+        for p in base.glob("*.md"):
+            merged[p.stem] = p.read_text()
+    return merged
 
 
 def _get_mode_prompt(mode: Mode) -> str:
     """Return the system prompt for a mode; fall back to 'free' if missing."""
     global _mode_prompts_cache
-    try:
-        mtime = _PROMPTS_DIR.stat().st_mtime_ns
-    except OSError:
-        prompts = _mode_prompts_cache[1]
-    else:
-        if mtime != _mode_prompts_cache[0]:
-            _mode_prompts_cache = (
-                mtime,
-                {p.stem: p.read_text() for p in _PROMPTS_DIR.glob("*.md")},
-            )
-        prompts = _mode_prompts_cache[1]
+    mtimes: list[int] = []
+    for base in _prompt_dirs():
+        try:
+            mtimes.append(base.stat().st_mtime_ns)
+        except OSError:
+            mtimes.append(-1)
+    key = tuple(mtimes)
+    if key != _mode_prompts_cache[0]:
+        _mode_prompts_cache = (key, _scan_prompts())
+    prompts = _mode_prompts_cache[1]
     if mode in prompts:
         return prompts[mode]
     if mode == "task" and "task-manager" in prompts:
