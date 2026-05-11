@@ -343,6 +343,7 @@ class _StreamCtx:
     used_tmux: bool
     live_buffer: LiveStatusBuffer | None
     sent_message_ids: list[int]
+    topic_config: TopicConfig | None = None
     accumulated_text: str = ""
     send_failed: bool = False
 
@@ -507,10 +508,20 @@ async def _send_final_response(ctx: _StreamCtx, final_text: str) -> None:
     progress updates. Aborts early if a prior handler already flipped
     ``send_failed`` (Telegram clearly rejecting everything).
     """
-    # Supergroup forum: topic_keyboard (3 buttons in a row)
-    # Private chat: no keyboard (buttons would go to General topic)
+    # Supergroup forum: topic_keyboard (model + permission buttons).
+    # Private chat: no keyboard (buttons would go to General topic).
     is_group = ctx.message.chat.type == ChatType.SUPERGROUP
-    reply_kb = topic_keyboard() if is_group else None
+    if is_group and ctx.topic_config is not None and ctx.channel_key[1] is not None:
+        topic_settings = ctx.topic_config.get_topic(ctx.channel_key[1])
+        reply_kb = topic_keyboard(
+            engine=topic_settings.engine,
+            model=topic_settings.model,
+            permission_mode=topic_settings.permission_mode,
+        )
+    elif is_group:
+        reply_kb = topic_keyboard()
+    else:
+        reply_kb = None
 
     chunks = split_html_message(final_text)
     response_message_ids: list[int] = []
@@ -628,6 +639,7 @@ async def send_streaming_response(
         used_tmux=used_tmux,
         live_buffer=live_buffer,
         sent_message_ids=sent_message_ids,
+        topic_config=topic_config,
     )
 
     async def _live_append_status(event: StreamEvent) -> bool:

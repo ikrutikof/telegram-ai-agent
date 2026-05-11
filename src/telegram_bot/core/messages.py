@@ -195,10 +195,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.file_too_large": "File is too large (max {size} MB)",
         "ui.forward_error": "Failed to process messages, try again",
         # --- UI: keyboard buttons -------------------------------------
-        "ui.btn_new_chat": "New chat",
-        "ui.btn_cancel": "Cancel ❌",
-        "ui.btn_tui": "TUI 🖥",
-        "ui.btn_permission_mode": "🔐 Access",
+        "ui.btn_new_chat": "🔄",
+        "ui.btn_cancel": "✕",
         # --- CC content prefixes (injected into prompts) --------------
         "cc.voice_label": "Voice",
         "cc.videomessage_label": "Video message",
@@ -458,10 +456,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.file_too_large": "Файл слишком большой (максимум {size} МБ)",
         "ui.forward_error": "Не удалось обработать сообщения, попробуй ещё раз",
         # --- UI: keyboard buttons -------------------------------------
-        "ui.btn_new_chat": "Новый чат",
-        "ui.btn_cancel": "Отменить ❌",
-        "ui.btn_tui": "TUI 🖥",
-        "ui.btn_permission_mode": "🔐 Доступ",
+        "ui.btn_new_chat": "🔄",
+        "ui.btn_cancel": "✕",
         # CC content prefixes are intentionally English-only — see MESSAGES["en"].
         # --- Queue messages -------------------------------------------
         "ui.queue_added_batch": "Добавлено в батч, он №{position} в очереди",

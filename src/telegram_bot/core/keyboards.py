@@ -17,27 +17,95 @@ _RESUME_BUTTONS_PER_ROW = 3
 _TELEGRAM_BUTTON_TEXT_LIMIT = 64
 
 
-def topic_keyboard() -> ReplyKeyboardMarkup:
-    """Reply keyboard with new chat, cancel, and a TUI-snapshot shortcut.
-    The TUI button sends the i18n text `t("ui.btn_tui")` (e.g. "TUI 🖥");
-    `handle_tui_button` in `handlers/tail.py` listens for that exact text
-    and forwards to `handle_tail_command`, so the user gets the same
-    `/tui` snapshot with one keyboard tap instead of typing the slash
-    command."""
+_REPLY_MODEL_LABELS: dict[str, tuple[tuple[str, str], ...]] = {
+    "claude": (("sonnet", "SON"), ("opus", "OPS"), ("haiku", "HIK")),
+    "codex": (("gpt-5", "G5"), ("gpt-5-mini", "G5M"), ("gpt-5-codex", "G5C")),
+}
+
+_REPLY_PERMISSION_LABELS: tuple[tuple[str, str], ...] = (
+    ("default", "🔔 ask"),
+    ("plan", "📋 plan"),
+    ("acceptEdits", "✏️ auto"),
+    ("bypassPermissions", "🔓 bypass"),
+)
+
+
+def _check(active: bool, text: str) -> str:
+    return f"✅ {text}" if active else text
+
+
+def topic_keyboard(
+    *,
+    engine: str = "claude",
+    model: str | None = None,
+    permission_mode: str | None = None,
+) -> ReplyKeyboardMarkup:
+    """Reply keyboard with model picker, new-chat/cancel, and permission picker.
+
+    Top row (5): three model presets + 🔄 (new chat) + ✕ (cancel). Currently
+    active model gets a ✅ prefix. Bottom row (4): permission_mode pickers
+    with ✅ on the active one. Telegram cannot edit a reply keyboard in place,
+    so each tap is followed by a short ack message that re-sends the keyboard
+    with the updated ✅ position.
+    """
+    presets = _REPLY_MODEL_LABELS.get(engine, _REPLY_MODEL_LABELS["claude"])
+    top_row = [KeyboardButton(text=_check(model == value, label)) for value, label in presets]
+    top_row.extend(
+        [
+            KeyboardButton(text=t("ui.btn_new_chat")),
+            KeyboardButton(text=t("ui.btn_cancel")),
+        ]
+    )
+    bottom_row = [
+        KeyboardButton(text=_check(permission_mode == value, label))
+        for value, label in _REPLY_PERMISSION_LABELS
+    ]
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text=t("ui.btn_new_chat")),
-                KeyboardButton(text=t("ui.btn_cancel")),
-                KeyboardButton(text=t("ui.btn_tui")),
-            ],
-            [
-                KeyboardButton(text=t("ui.btn_permission_mode")),
-            ],
-        ],
+        keyboard=[top_row, bottom_row],
         is_persistent=True,
         resize_keyboard=True,
     )
+
+
+def reply_model_label_to_value(text: str, engine: str) -> str | None:
+    """Map a tapped reply-keyboard model button back to its preset value.
+
+    Accepts both plain (``"SON"``) and active-marked (``"✅ SON"``) forms.
+    """
+    stripped = text.removeprefix("✅ ").strip()
+    presets = _REPLY_MODEL_LABELS.get(engine, ())
+    for value, label in presets:
+        if label == stripped:
+            return value
+    return None
+
+
+def reply_permission_label_to_value(text: str) -> str | None:
+    """Map a tapped reply-keyboard permission button back to its mode value."""
+    stripped = text.removeprefix("✅ ").strip()
+    for value, label in _REPLY_PERMISSION_LABELS:
+        if label == stripped:
+            return value
+    return None
+
+
+def reply_model_button_texts() -> set[str]:
+    """All possible texts a model button may carry (with/without ✅)."""
+    out: set[str] = set()
+    for presets in _REPLY_MODEL_LABELS.values():
+        for _value, label in presets:
+            out.add(label)
+            out.add(f"✅ {label}")
+    return out
+
+
+def reply_permission_button_texts() -> set[str]:
+    """All possible texts a permission button may carry (with/without ✅)."""
+    out: set[str] = set()
+    for _value, label in _REPLY_PERMISSION_LABELS:
+        out.add(label)
+        out.add(f"✅ {label}")
+    return out
 
 
 def stream_mode_keyboard(current: str | None = None) -> InlineKeyboardMarkup:

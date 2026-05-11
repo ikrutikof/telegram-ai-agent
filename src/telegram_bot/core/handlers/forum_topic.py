@@ -29,6 +29,7 @@ from telegram_bot.core.config import Settings
 from telegram_bot.core.keyboards import topic_keyboard
 from telegram_bot.core.messages import t
 from telegram_bot.core.services.claude import DEFAULT_MODE
+from telegram_bot.core.services.topic_config import TopicConfig
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,9 @@ def _save_config(path: Path, data: dict[str, Any]) -> None:
 
 
 @router.message(F.forum_topic_created)
-async def on_topic_created(message: Message, settings: Settings, bot: Bot) -> None:
+async def on_topic_created(
+    message: Message, settings: Settings, bot: Bot, topic_config: TopicConfig
+) -> None:
     """Add a new topic to topic_config.json with default mode/cwd, then post a welcome."""
     if message.forum_topic_created is None or message.message_thread_id is None:
         return
@@ -109,6 +112,7 @@ async def on_topic_created(message: Message, settings: Settings, bot: Bot) -> No
     if not newly_registered:
         return
 
+    topic_settings = topic_config.get_topic(thread_id)
     try:
         await bot.send_message(
             chat_id=chat_id,
@@ -116,7 +120,11 @@ async def on_topic_created(message: Message, settings: Settings, bot: Bot) -> No
             text=t("ui.topic_welcome"),
             parse_mode=ParseMode.HTML,
             disable_notification=True,
-            reply_markup=topic_keyboard(),
+            reply_markup=topic_keyboard(
+                engine=topic_settings.engine,
+                model=topic_settings.model,
+                permission_mode=topic_settings.permission_mode,
+            ),
         )
     except TelegramBadRequest:
         logger.warning(

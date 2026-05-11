@@ -15,7 +15,7 @@ from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from aiogram.types.inaccessible_message import InaccessibleMessage
 
 from telegram_bot.core.handlers.forward import ForwardBatcher
@@ -27,6 +27,10 @@ from telegram_bot.core.keyboards import (
     exec_mode_keyboard,
     model_keyboard,
     permission_mode_keyboard,
+    reply_model_button_texts,
+    reply_model_label_to_value,
+    reply_permission_button_texts,
+    reply_permission_label_to_value,
     resume_keyboard,
     stream_mode_keyboard,
     topic_keyboard,
@@ -114,10 +118,23 @@ def _resume_caption(
 
 
 @router.message(CommandStart())
-async def handle_start(message: Message) -> None:
+async def handle_start(message: Message, topic_config: TopicConfig) -> None:
     logger.debug("User %s started the bot", message.from_user and message.from_user.id)
     is_group = message.chat.type == ChatType.SUPERGROUP
-    keyboard = topic_keyboard() if is_group else ReplyKeyboardRemove()
+    keyboard: ReplyKeyboardMarkup | ReplyKeyboardRemove
+    if is_group:
+        thread_id = message.message_thread_id
+        if thread_id is not None:
+            settings = topic_config.get_topic(thread_id)
+            keyboard = topic_keyboard(
+                engine=settings.engine,
+                model=settings.model,
+                permission_mode=settings.permission_mode,
+            )
+        else:
+            keyboard = topic_keyboard()
+    else:
+        keyboard = ReplyKeyboardRemove()
     await message.answer(
         text=t("ui.start_welcome"),
         reply_markup=keyboard,
@@ -582,18 +599,137 @@ async def _send_btab_to_tmux(session_name: str, count: int) -> bool:
     return True
 
 
-@router.message(F.text == t("ui.btn_permission_mode"))
-async def handle_permission_mode_button(message: Message, topic_config: TopicConfig) -> None:
-    """Reply-keyboard shortcut: show the permission-mode picker."""
+@router.message(F.text.in_(reply_permission_button_texts()))
+async def handle_permission_mode_reply_button(
+    message: Message,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+) -> None:
+    """Reply-keyboard tap on a permission-mode button — apply directly.
+
+    Same logic as :func:`on_permission_mode_click`, but driven by the
+    persistent reply keyboard so the user switches modes without seeing a
+    picker. Telegram cannot edit a reply keyboard in place, so we follow
+    every successful tap with a one-line ack message that re-attaches a
+    refreshed `topic_keyboard` carrying the new ✅ position.
+    """
     _, thread_id = channel_key(message)
     if thread_id is None:
         await message.answer(t("ui.permission_mode_not_in_forum"))
         return
-    current = topic_config.get_topic(thread_id).permission_mode
+
+    text = message.text or ""
+    new_mode = reply_permission_label_to_value(text)
+    if new_mode is None:
+        return
+
+    settings = topic_config.get_topic(thread_id)
+    previous = settings.permission_mode
+    if new_mode == previous:
+        await message.answer(
+            t("ui.permission_mode_changed", mode=new_mode),
+            reply_markup=topic_keyboard(
+                engine=settings.engine,
+                model=settings.model,
+                permission_mode=new_mode,
+            ),
+        )
+        return
+
+    ok = await topic_config.update_permission_mode(thread_id, new_mode)  # type: ignore[arg-type]
+    if not ok:
+        await message.answer(t("ui.permission_mode_write_failed"))
+        return
+
+    pending_restart = False
+    key: ChannelKey = (message.chat.id, thread_id)
+    if tmux_manager.is_active(key):
+        steps = _shift_tab_count(previous, new_mode)
+        if steps is None:
+            pending_restart = True
+        elif steps > 0:
+            session_name = tmux_manager.get_session_name(key)
+            if session_name is not None:
+                await _send_btab_to_tmux(session_name, steps)
+
+    toast_key = (
+        "ui.permission_mode_changed_pending_restart"
+        if pending_restart
+        else "ui.permission_mode_changed"
+    )
     await message.answer(
-        t("ui.permission_mode_picker_caption", current=current),
-        reply_markup=permission_mode_keyboard(current),
-        parse_mode="HTML",
+        t(toast_key, mode=new_mode),
+        reply_markup=topic_keyboard(
+            engine=settings.engine,
+            model=settings.model,
+            permission_mode=new_mode,
+        ),
+    )
+
+
+@router.message(F.text.in_(reply_model_button_texts()))
+async def handle_model_reply_button(
+    message: Message,
+    topic_config: TopicConfig,
+    tmux_manager: TmuxManager,
+    message_queue: MessageQueue,
+    session_manager: SessionManager,
+) -> None:
+    """Reply-keyboard tap on a model preset (SON/OPS/HIK or G5/...).
+
+    Mirrors `/model <name>`: persist + drop the live tmux pane + clear the
+    cached subprocess session id so the next user message starts fresh
+    under the new model. Cross-engine taps (e.g. tapping "G5" while the
+    topic is on Claude) are silently ignored — the button does not belong
+    to the active engine.
+    """
+    _, thread_id = channel_key(message)
+    if thread_id is None:
+        return
+
+    settings = topic_config.get_topic(thread_id)
+    text = message.text or ""
+    new_model = reply_model_label_to_value(text, settings.engine)
+    if new_model is None:
+        return
+
+    if new_model == settings.model:
+        await message.answer(
+            t("ui.model_already", model=_model_display(new_model)),
+            reply_markup=topic_keyboard(
+                engine=settings.engine,
+                model=new_model,
+                permission_mode=settings.permission_mode,
+            ),
+        )
+        return
+
+    key: ChannelKey = (message.chat.id, thread_id)
+    if tmux_manager.is_processing(key) or message_queue.is_busy(key):
+        await message.answer(t("ui.exec_mode_busy"))
+        return
+
+    user_id = message.from_user.id if message.from_user else None
+    ok = await _apply_model_change(
+        thread_id=thread_id,
+        new_model=new_model,
+        topic_config=topic_config,
+        tmux_manager=tmux_manager,
+        session_manager=session_manager,
+        key=key,
+        user_id=user_id,
+    )
+    if not ok:
+        await message.answer(t("ui.model_write_failed"))
+        return
+
+    await message.answer(
+        t("ui.model_changed", model=_model_display(new_model)),
+        reply_markup=topic_keyboard(
+            engine=settings.engine,
+            model=new_model,
+            permission_mode=settings.permission_mode,
+        ),
     )
 
 

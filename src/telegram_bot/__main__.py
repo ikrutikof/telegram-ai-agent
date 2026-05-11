@@ -51,6 +51,7 @@ async def process_queue_item(
     tmux_manager: TmuxManager,
     usage_tracker: UsageTracker,
     pin_manager: PinManager,
+    topic_config: TopicConfig,
 ) -> None:
     """Send a queued prompt to CC; on session change, notify the user."""
     old_session_id = session_manager.get_current_session_id(channel_key)
@@ -66,11 +67,16 @@ async def process_queue_item(
     if session_changed and target_session_id:
         chat_id, thread_id = channel_key
         notification = t("ui.session_switched", sid=target_session_id[:8])
+        settings = topic_config.get_topic(thread_id) if thread_id is not None else None
         try:
             await bot.send_message(
                 chat_id,
                 notification,
-                reply_markup=topic_keyboard(),
+                reply_markup=topic_keyboard(
+                    engine=settings.engine if settings else "claude",
+                    model=settings.model if settings else None,
+                    permission_mode=settings.permission_mode if settings else None,
+                ),
                 message_thread_id=thread_id,
             )
         except TelegramBadRequest:
@@ -142,6 +148,7 @@ async def _start() -> None:
             tmux_manager=tmux_manager,
             usage_tracker=usage_tracker,
             pin_manager=pin_manager,
+            topic_config=topic_config,
         )
 
     message_queue = MessageQueue(bot, session_manager, _process_queue_item)

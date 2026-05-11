@@ -33,7 +33,6 @@ from aiogram.types import CallbackQuery, Message
 from telegram_bot.core.messages import t
 from telegram_bot.core.services.tmux_manager import TmuxManager
 from telegram_bot.core.services.tmux_modal_watchdog import (
-    AUDIT_SOURCE_TUI_BUTTON,
     AUDIT_SOURCE_USER_COMMAND,
     log_alert_audit,
 )
@@ -130,19 +129,6 @@ def _format_pane_html(raw_pane: str) -> str:
 
 def _resolve_session_name(tmux_manager: TmuxManager, key: ChannelKey) -> str | None:
     return tmux_manager.get_session_name(key)
-
-
-@router.message(F.text == t("ui.btn_tui"))
-async def handle_tui_button(message: Message, tmux_manager: TmuxManager) -> None:
-    """Reply-button shortcut for /tui. Aliases the same entry point so the
-    user can reach the TUI snapshot with one keyboard tap instead of
-    typing `/tui`."""
-    await _handle_tail_entry(
-        message,
-        tmux_manager,
-        audit_source=AUDIT_SOURCE_TUI_BUTTON,
-        audit_reason="user_pressed_tui_button",
-    )
 
 
 @router.message(Command("tui", "tail"))
