@@ -201,6 +201,160 @@ def test_shift_tab_count_bypass_requires_respawn() -> None:
     assert _shift_tab_count("default", "bypassPermissions") is None
 
 
+def test_topic_config_parses_env_override(tmp_path: Path) -> None:
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "7": {
+                        "name": "Overflow",
+                        "type": "assistant",
+                        "mode": "free",
+                        "env": {"ANTHROPIC_API_KEY": "sk-ant-overflow"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    topic = TopicConfig(str(config_path), ".").get_topic(7)
+
+    assert topic.env == {"ANTHROPIC_API_KEY": "sk-ant-overflow"}
+
+
+def test_topic_config_env_defaults_to_none_when_missing(tmp_path: Path) -> None:
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "8": {
+                        "name": "Plain",
+                        "type": "assistant",
+                        "mode": "free",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    topic = TopicConfig(str(config_path), ".").get_topic(8)
+
+    assert topic.env is None
+
+
+def test_topic_config_env_round_trip_preserves_field(tmp_path: Path) -> None:
+    """Editing one field via update_* must not strip a sibling env override."""
+    import asyncio
+
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "9": {
+                        "name": "RT",
+                        "type": "assistant",
+                        "mode": "free",
+                        "env": {"FOO": "bar"},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = TopicConfig(str(config_path), ".")
+    # Touch the file via a normal update path; env must survive.
+    asyncio.run(config.update_engine(9, "claude"))
+
+    reloaded = TopicConfig(str(config_path), ".").get_topic(9)
+    assert reloaded.env == {"FOO": "bar"}
+    assert reloaded.engine == "claude"
+
+
+def test_topic_config_env_with_bad_shape_is_dropped(tmp_path: Path) -> None:
+    config_path = tmp_path / "topic_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "topics": {
+                    "10": {
+                        "name": "Bad",
+                        "type": "assistant",
+                        "mode": "free",
+                        "env": {"OK": "ok", "BAD": 42},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    topic = TopicConfig(str(config_path), ".").get_topic(10)
+    assert topic.env is None
+
+
+def test_spawn_tmux_emits_e_flags_for_extra_env(tmp_path: Path, monkeypatch) -> None:
+    """`extra_env` must materialize as `-e KEY=VALUE` flags before startup_cmd."""
+    import asyncio
+
+    from telegram_bot.core.services import tmux_manager as tmux_module
+    from telegram_bot.core.services.tmux_manager import TmuxManager
+
+    captured_argv: list[list[str]] = []
+
+    class _FakeCompleted:
+        def __init__(self) -> None:
+            self.returncode = 0
+            self.stdout = ""
+            self.stderr = ""
+
+    def _fake_run(argv, *args, **kwargs):
+        captured_argv.append(list(argv))
+        return _FakeCompleted()
+
+    async def _fake_true(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(tmux_module.subprocess, "run", _fake_run)
+    monkeypatch.setattr(tmux_module, "await_prompt_ready", _fake_true)
+    monkeypatch.setattr(TmuxManager, "_probe_input_ready", lambda *a, **kw: _fake_true())
+
+    mgr = TmuxManager.__new__(TmuxManager)
+    mgr._sessions_dir = tmp_path / "sessions"  # type: ignore[attr-defined]
+    mgr._spawn_deadlines = {}  # type: ignore[attr-defined]
+
+    async def run_spawn() -> None:
+        await mgr._spawn_tmux(
+            name="t-test",
+            session_dir=tmp_path / "sess",
+            cwd=str(tmp_path),
+            startup_cmd=["claude", "--help"],
+            channel_key=None,
+            provider="claude",
+            extra_env={"ANTHROPIC_API_KEY": "sk-ant-x", "FOO": "bar"},
+        )
+
+    asyncio.run(run_spawn())
+
+    new_session_argv = next(
+        (argv for argv in captured_argv if len(argv) >= 2 and argv[1] == "new-session"),
+        None,
+    )
+    assert new_session_argv is not None, captured_argv
+    assert "-e" in new_session_argv
+    assert "ANTHROPIC_API_KEY=sk-ant-x" in new_session_argv
+    assert "FOO=bar" in new_session_argv
+    # The `-e` flags must precede the startup command.
+    first_e = new_session_argv.index("-e")
+    claude_idx = new_session_argv.index("claude")
+    assert first_e < claude_idx
+
+
 def test_codex_provider_parser_smoke() -> None:
     parsed = CODEX_ADAPTER.parse_exec_event('{"type":"thread.started","thread_id":"abc"}')
 
@@ -315,3 +469,116 @@ def test_runtime_mcp_path_is_absolute(tmp_path: Path, monkeypatch) -> None:
     payload = json.loads(expected.read_text(encoding="utf-8"))
     assert payload["mcpServers"]["bot"]["env"]["TELEGRAM_CHAT_ID"] == "-100"
     assert payload["mcpServers"]["bot"]["env"]["TELEGRAM_THREAD_ID"] == "8"
+
+
+class _SubprocessShortCircuitError(Exception):
+    """Sentinel exception used by tests to short-circuit subprocess spawn."""
+
+
+def test_run_cc_stream_passes_topic_env_to_subprocess(tmp_path: Path, monkeypatch) -> None:
+    """Per-topic env must be merged on top of os.environ for the spawned CLI.
+
+    Subprocess exec_mode is the default — without this plumbing the spawned
+    `claude` ignores the topic's `ANTHROPIC_API_KEY` and falls back to the
+    bot's subscription token (the bug this patch fixes).
+    """
+    import asyncio
+    import contextlib
+
+    from telegram_bot.core.services import claude as claude_module
+    from telegram_bot.core.services.claude import SessionData
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="test-token",
+        project_root=str(tmp_path),
+        default_cwd=".",
+    )
+    manager = SessionManager(settings)
+
+    captured_kwargs: dict[str, object] = {}
+
+    async def _fake_create_subprocess_exec(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        captured_kwargs["__argv__"] = args
+        raise _SubprocessShortCircuitError("short-circuit before stream read")
+
+    monkeypatch.setattr(
+        claude_module.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec
+    )
+    # PATH is the canary for "os.environ was preserved, not replaced".
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    session = SessionData(
+        cwd=str(tmp_path),
+        mcp_config=str(tmp_path / ".mcp.bot.json"),
+        chat_id=1,
+        thread_id=42,
+        engine="claude",
+        extra_env={"ANTHROPIC_API_KEY": "sk-ant-per-topic", "PATH": "/override"},
+    )
+
+    async def _on_event(_event):
+        return None
+
+    async def _run() -> None:
+        with contextlib.suppress(_SubprocessShortCircuitError):
+            await manager._run_cc_stream("hi", session, _on_event)
+
+    asyncio.run(_run())
+
+    env = captured_kwargs.get("env")
+    assert isinstance(env, dict), captured_kwargs
+    # Topic override wins.
+    assert env["ANTHROPIC_API_KEY"] == "sk-ant-per-topic"
+    assert env["PATH"] == "/override"
+    # os.environ entries that the topic didn't override must survive — pick
+    # any other env var set in the test process. HOME is set by pytest/uv.
+    assert "HOME" in env
+
+
+def test_run_cc_stream_omits_env_when_no_topic_override(tmp_path: Path, monkeypatch) -> None:
+    """Without per-topic env, subprocess inherits parent env (env=None)."""
+    import asyncio
+    import contextlib
+
+    from telegram_bot.core.services import claude as claude_module
+    from telegram_bot.core.services.claude import SessionData
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="test-token",
+        project_root=str(tmp_path),
+        default_cwd=".",
+    )
+    manager = SessionManager(settings)
+
+    captured_kwargs: dict[str, object] = {}
+
+    async def _fake_create_subprocess_exec(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        raise _SubprocessShortCircuitError("short-circuit")
+
+    monkeypatch.setattr(
+        claude_module.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec
+    )
+
+    session = SessionData(
+        cwd=str(tmp_path),
+        mcp_config=str(tmp_path / ".mcp.bot.json"),
+        chat_id=1,
+        thread_id=43,
+        engine="claude",
+        extra_env=None,
+    )
+
+    async def _on_event(_event):
+        return None
+
+    async def _run() -> None:
+        with contextlib.suppress(_SubprocessShortCircuitError):
+            await manager._run_cc_stream("hi", session, _on_event)
+
+    asyncio.run(_run())
+
+    assert captured_kwargs.get("env") is None

@@ -308,6 +308,22 @@ class TmuxManager:
     def get_topic_config(self) -> object | None:
         return self._topic_config
 
+    def _resolve_topic_env(self, channel_key: ChannelKey | None) -> dict[str, str] | None:
+        """Return the per-topic env override for a channel, or None.
+
+        Centralizes the lookup so all `_spawn_tmux` callers stay one-liner.
+        Falls back to None when the topic config isn't wired up yet
+        (early bootstrapping / unit tests) or the thread has no override.
+        """
+        if channel_key is None or self._topic_config is None:
+            return None
+        thread_id = channel_key[1]
+        get_topic = getattr(self._topic_config, "get_topic", None)
+        if get_topic is None:
+            return None
+        settings = get_topic(thread_id)
+        return getattr(settings, "env", None)
+
     # --- Public API ---
 
     def get_buffer(self, channel_key: ChannelKey) -> object | None:
@@ -511,6 +527,7 @@ class TmuxManager:
                 startup_cmd=startup_cmd,
                 channel_key=channel_key,
                 provider=provider,
+                extra_env=self._resolve_topic_env(channel_key),
             )
         except Exception as exc:
             await self._edit_engine_loading_message(
@@ -544,6 +561,7 @@ class TmuxManager:
         startup_cmd: list[str],
         channel_key: ChannelKey | None = None,
         provider: str = "claude",
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         """Spawn a tmux session running `claude` TUI and await prompt readiness.
 
@@ -555,6 +573,11 @@ class TmuxManager:
           (20-80 ms on idle, seconds under load).
         - On readiness-timeout `await_prompt_ready` already kills the
           session; we translate that to `RuntimeError` for the caller.
+        - `extra_env` is forwarded to the new tmux session via `-e KEY=VALUE`
+          flags. We intentionally do NOT pass `env=` to subprocess.run —
+          a long-running tmux server already has its own environment, and
+          a freshly-spawned `tmux` client only sets per-session env via
+          `-e`.
         """
         session_dir.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(
@@ -563,6 +586,11 @@ class TmuxManager:
 
         spawn_start = time.monotonic()
         deadline = spawn_start + _SPAWN_READINESS_BUDGET_SEC
+
+        env_flags: list[str] = []
+        if extra_env:
+            for key, value in extra_env.items():
+                env_flags.extend(["-e", f"{key}={value}"])
 
         new_session_argv = [
             "tmux",
@@ -574,6 +602,7 @@ class TmuxManager:
             "200",
             "-y",
             "50",
+            *env_flags,
             *startup_cmd,
         ]
         result = await asyncio.to_thread(
@@ -2110,6 +2139,7 @@ class TmuxManager:
                 startup_cmd=startup_cmd,
                 channel_key=channel_key,
                 provider=state.provider,
+                extra_env=self._resolve_topic_env(channel_key),
             )
         except RuntimeError:
             # Spawn failed — zero the offset so a future tail doesn't seek
@@ -2209,6 +2239,7 @@ class TmuxManager:
                 startup_cmd=startup_cmd,
                 channel_key=channel_key,
                 provider=state.provider,
+                extra_env=self._resolve_topic_env(channel_key),
             )
         except RuntimeError:
             state.offset = 0
@@ -2336,6 +2367,7 @@ class TmuxManager:
                     startup_cmd=startup_cmd,
                     channel_key=channel_key,
                     provider=target_provider,
+                    extra_env=settings.env,
                 )
             except RuntimeError:
                 self._sessions.pop(channel_key, None)

@@ -117,6 +117,11 @@ class SessionData:
     thread_id: int | None = None
     engine: str = "claude"
     model: str | None = None
+    # Per-topic env override forwarded to the spawned `claude`/`codex` CLI
+    # subprocess. Mirrors the tmux-path `extra_env` plumbed in `_spawn_tmux`
+    # so topics with a custom ANTHROPIC_API_KEY don't leak onto the bot's
+    # subscription quota in subprocess exec_mode.
+    extra_env: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -280,6 +285,7 @@ class SessionManager:
         session.mcp_config = runtime.mcp_config or ""
         session.engine = choose_available_engine(runtime.engine) or runtime.engine
         session.model = runtime.model
+        session.extra_env = topic.env
 
     def _get_session(self, channel_key: ChannelKey) -> SessionData:
         if channel_key not in self._sessions:
@@ -686,6 +692,14 @@ class SessionManager:
             session_id,
         )
 
+        # Merge per-topic env over os.environ so PATH/HOME/etc. survive while
+        # topic-scoped overrides (e.g. ANTHROPIC_API_KEY) win — mirrors the
+        # tmux-path `extra_env` plumbing in `_spawn_tmux`. Pass `env=None` when
+        # there's no override so subprocess inherits parent env naturally.
+        subprocess_env: dict[str, str] | None = None
+        if session.extra_env:
+            subprocess_env = {**os.environ, **session.extra_env}
+
         for attempt in range(1, 4):
             try:
                 process = await asyncio.create_subprocess_exec(
@@ -695,6 +709,7 @@ class SessionManager:
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
                     cwd=cwd,
+                    env=subprocess_env,
                     limit=10
                     * 1024
                     * 1024,  # 10MB line buffer (CC embeds base64 PDFs in stream JSON)

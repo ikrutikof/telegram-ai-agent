@@ -66,6 +66,33 @@ def _normalize_model(model: object) -> str | None:
     return normalized if _MODEL_OVERRIDE_RE.fullmatch(normalized) else None
 
 
+def _normalize_env(raw: object, *, thread_id: int | None = None) -> dict[str, str] | None:
+    """Validate a per-topic env override.
+
+    Accepts a dict[str, str] only. Drops the whole field (returns None) on
+    any shape mismatch and logs a warning — partial acceptance would let a
+    typo silently strip the override and fall back to the bot's own env,
+    which is exactly the failure mode this feature exists to prevent.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        logger.warning("Invalid env (not an object) for topic %s, dropping", thread_id)
+        return None
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            logger.warning(
+                "Invalid env entry %r=%r for topic %s, dropping whole env",
+                key,
+                value,
+                thread_id,
+            )
+            return None
+        result[key] = value
+    return result or None
+
+
 def _valid_modes() -> set[str]:
     """A mode is valid if a matching prompts/<mode>.md currently exists on disk."""
     global _valid_modes_cache
@@ -92,6 +119,11 @@ class TopicSettings:
     engine: Engine = _DEFAULT_ENGINE
     model: str | None = None
     permission_mode: PermissionMode = _DEFAULT_PERMISSION_MODE
+    # Per-topic env override forwarded to the spawned `claude`/`codex` CLI
+    # process via `tmux new-session -e KEY=VALUE`. Use case: route a specific
+    # topic through a separate ANTHROPIC_API_KEY when the subscription quota
+    # is exhausted.
+    env: dict[str, str] | None = None
 
 
 def _default_topic() -> TopicSettings:
@@ -295,6 +327,8 @@ class TopicConfig:
                 else:
                     permission_mode = raw_permission_mode  # type: ignore[assignment]
 
+                env = _normalize_env(value.get("env"), thread_id=thread_id)
+
                 topics[thread_id] = TopicSettings(
                     name=name,
                     type=topic_type,
@@ -306,6 +340,7 @@ class TopicConfig:
                     engine=engine,
                     model=model,
                     permission_mode=permission_mode,
+                    env=env,
                 )
 
         # Parse routing
