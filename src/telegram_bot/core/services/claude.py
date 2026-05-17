@@ -102,6 +102,27 @@ def _valid_model_override(model: object) -> str | None:
     return normalized if _MODEL_OVERRIDE_RE.fullmatch(normalized) else None
 
 
+_PLAN_MODE_HINT = (
+    "\n\n<plan-mode>\n"
+    "You are running under --permission-mode plan: Write/Edit/side-effecting "
+    "Bash are disabled, and ExitPlanMode is intentionally blocked in this "
+    "Telegram runtime (CC's -p flow has no channel to approve it — a call "
+    "would just round-trip as an error).\n"
+    "When the plan is ready, post it as a normal Markdown reply in the chat "
+    "and STOP. Do NOT render fake CLI prompts, boxed menus, or button-like "
+    "text — the user can't click them.\n"
+    "End the plan with one short line asking the user to either reply with "
+    "corrections, or switch the permission mode via the topic keyboard / "
+    "/permissions to start implementation.\n"
+    "</plan-mode>\n"
+)
+
+
+def _plan_mode_hint(permission_mode: str) -> str:
+    """System-prompt addendum injected on fresh plan-mode sessions."""
+    return _PLAN_MODE_HINT if permission_mode == "plan" else ""
+
+
 @dataclass
 class SessionData:
     session_id: str | None = None
@@ -387,10 +408,13 @@ class SessionManager:
         """Build claude CLI command with mode-specific prompts, tools, and mcp-config."""
         mcp_path = mcp_config or str(Path(self._settings.project_root) / ".mcp.bot.json")
         permission_mode = self._resolve_permission_mode(thread_id)
-        # plan mode needs the EnterPlanMode tool unblocked; for the rest we
-        # keep blocking it (legacy behavior — cuts noise in non-plan flows).
+        # ExitPlanMode is blocked in plan mode because CC's -p (non-interactive)
+        # flow has no channel to approve it — calling it just returns
+        # "Exit plan mode?" as is_error, which the LLM then hallucinates as a
+        # fake CLI prompt with non-functional buttons in chat. EnterPlanMode is
+        # blocked outside plan mode so the LLM can't switch in unexpectedly.
         disallowed = (
-            "AskUserQuestion,TeamCreate"
+            "AskUserQuestion,TeamCreate,ExitPlanMode"
             if permission_mode == "plan"
             else "AskUserQuestion,EnterPlanMode,TeamCreate"
         )
@@ -423,7 +447,9 @@ class SessionManager:
         tg_context = self._build_tg_context(
             chat_id, thread_id, cwd_configured=self._is_cwd_configured(thread_id)
         )
-        full_prompt = _get_mode_prompt(mode) + tg_context + prompt
+        full_prompt = (
+            _get_mode_prompt(mode) + _plan_mode_hint(permission_mode) + tg_context + prompt
+        )
         return [*base, "-p", full_prompt]
 
     def _build_full_prompt(
@@ -571,10 +597,13 @@ class SessionManager:
         # legacy `--dangerously-skip-permissions` flag; CC accepts it on TUI
         # startup the same way.
         permission_flag = ["--permission-mode", permission_mode]
-        # plan mode needs EnterPlanMode unblocked, otherwise we keep blocking
-        # it (matches subprocess flow).
+        # ExitPlanMode blocked in plan mode (same reason as subprocess flow:
+        # no clean approval channel through the bot). EnterPlanMode blocked
+        # outside plan mode to keep the LLM from switching in unexpectedly.
         disallowed = (
-            "AskUserQuestion" if permission_mode == "plan" else "AskUserQuestion,EnterPlanMode"
+            "AskUserQuestion,ExitPlanMode"
+            if permission_mode == "plan"
+            else "AskUserQuestion,EnterPlanMode"
         )
         cmd = [
             "claude",
