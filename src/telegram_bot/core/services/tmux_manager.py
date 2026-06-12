@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 import subprocess
@@ -129,6 +130,8 @@ from telegram_bot.core.tui.modal_detect import (
 )
 from telegram_bot.core.tui.paths import generate_session_uuid, transcript_path
 from telegram_bot.core.tui.send_keys import (
+    PASTE_MODE_CHAR_THRESHOLD,
+    send_ctrl_u,
     send_enter,
     send_paste,
     send_text_to_tmux,
@@ -168,6 +171,20 @@ _CODEX_PASTE_POLL_STEP_SEC = 0.1
 _CLAUDE_PASTE_RETRY_LIMIT = 3
 _CLAUDE_PASTE_POLL_BUDGET_SEC = 1.0
 _CLAUDE_PASTE_POLL_STEP_SEC = 0.1
+
+# `_send_with_modal_guard` settle pauses. Bracketed paste lands as one
+# event in Claude TUI, but the renderer needs a frame to absorb it before
+# Enter — without a settle, Enter races the paste and either triggers
+# nothing (paste still buffering) or submits the previous bar content.
+# Long/multiline payloads need more time to render; short single-line
+# get a smaller window so latency stays low.
+#
+# Threshold is aliased to `PASTE_MODE_CHAR_THRESHOLD` from `send_keys` —
+# both name the Claude TUI paste-mode trigger; keeping them linked
+# prevents drift if the TUI changes its threshold.
+_GUARD_LONG_PROMPT_THRESHOLD = PASTE_MODE_CHAR_THRESHOLD
+_GUARD_SETTLE_LONG_SEC = 0.5
+_GUARD_SETTLE_SHORT_SEC = 0.25
 
 # Probe-input readiness gate. After the prompt glyph (codex `>` / claude `>` markers) appears we
 # still cannot trust that the underlying ratatui (or similar) event
@@ -230,6 +247,15 @@ class TmuxManager:
         # (Decision 7). Cleared once the tail sees the file.
         self._spawn_deadlines: dict[ChannelKey, float] = {}
         self._codex_start_snapshots: dict[ChannelKey, tuple[set[Path], float]] = {}
+        # Channels whose most recent _spawn_tmux passed prompt-readiness but
+        # failed the input probe (probe budget elapsed without the test char
+        # appearing in the input bar). Set by `_spawn_tmux`, consumed by
+        # `start_session` to skip kill-on-failure and register the session
+        # anyway with `session_id=None`. Runtime-only — not persisted in
+        # state.json. After bot restart, `restore_all` reattaches the tmux
+        # session as a normal one; the modal watchdog will re-discover any
+        # still-open modal on its next tick.
+        self._probe_blocked: set[ChannelKey] = set()
         # LiveStatusBuffer per channel — owned by TmuxManager because the tail
         # loop outlives a single user message. Typed as object to avoid a
         # circular import on LiveStatusBuffer.
@@ -372,6 +398,40 @@ class TmuxManager:
         """Return current CC session_id for a channel."""
         state = self._sessions.get(channel_key)
         return state.session_id if state else None
+
+    @staticmethod
+    def expected_epoch(state: TmuxSessionState) -> str:
+        """8-hex epoch for inline-keyboard callback_data binding.
+
+        When the session has a real CC session_id, the first 8 hex chars
+        are the keyboard epoch (as before). When session_id is None — the
+        codex cold-start case where input is blocked by a startup-modal
+        and codex hasn't yet written its session_meta jsonl — derive a
+        stable 8-hex synthetic epoch from the tmux session_name. Same
+        format as a real epoch, passes the `[0-9a-f]{8}` regex in
+        `tail_keyboard.parse_tail_callback`. The synthetic epoch is
+        deterministic per channel, so a `/tui` keyboard built before the
+        real session_id materialises stays valid across re-renders; once
+        the real session_id arrives, the old synthetic keyboard becomes
+        stale (epoch mismatch) and the user is prompted to call /tui
+        again — same UX as after `/new`.
+        """
+        if state.session_id:
+            return state.session_id[:8]
+        # Non-cryptographic — just a stable derivation per session_name.
+        # `usedforsecurity=False` silences Bandit B324.
+        return hashlib.sha1(state.session_name.encode(), usedforsecurity=False).hexdigest()[:8]
+
+    def get_expected_epoch(self, channel_key: ChannelKey) -> str | None:
+        """Public helper for callback handlers: epoch for an active session.
+
+        Returns None when there is no registered session for the channel.
+        For registered sessions, falls back to a synthetic epoch when
+        the underlying CC session_id is not yet known (startup-modal
+        blocked codex cold-start). See `expected_epoch` for details.
+        """
+        state = self._sessions.get(channel_key)
+        return self.expected_epoch(state) if state else None
 
     def get_provider_model(self, channel_key: ChannelKey) -> tuple[str | None, str | None]:
         """Return (provider, model) for the live tmux session, or (None, None).
@@ -536,20 +596,49 @@ class TmuxManager:
             )
             raise
 
-        await self._edit_engine_loading_message(loading_msg, t("ui.engine_ready", engine=provider))
+        # `_spawn_tmux` may have succeeded structurally (tmux up + prompt
+        # ready) but the input probe failed — typically because a startup
+        # modal is blocking the input handler. In that case tmux is left
+        # alive (see _spawn_tmux) and the channel is flagged in
+        # `_probe_blocked`. Register the session anyway so /tui passes
+        # `is_active(key)` and the modal watchdog sees it; pick a
+        # different loading-message text so the user knows to open /tui.
+        is_probe_blocked = channel_key in self._probe_blocked
+        if is_probe_blocked:
+            await self._edit_engine_loading_message(
+                loading_msg,
+                t("ui.engine_started_input_blocked", engine=provider),
+            )
+        else:
+            await self._edit_engine_loading_message(
+                loading_msg, t("ui.engine_ready", engine=provider)
+            )
 
+        # The codex transcript discovery snapshot must be saved on BOTH
+        # the happy path AND the probe-blocked path. After the user
+        # dismisses the modal through /tui and sends their first real
+        # message, `_locate_codex_transcript_after_send` diffs the
+        # post-send jsonl listing against this snapshot to find the new
+        # session_id. Without it, that lookup would scan an empty
+        # baseline and pick up unrelated transcripts.
         if provider == "codex" and resume_session_id is None:
             self._codex_start_snapshots[channel_key] = (existing, since_wall)
 
         self._sessions[channel_key] = state
         self._save_state()
+        # Now that the session is registered, drop the probe-blocked flag.
+        # Future spawns (clear_context / new) start fresh; the flag only
+        # bridges the in-progress _spawn_tmux → start_session handoff.
+        self._probe_blocked.discard(channel_key)
         logger.info(
-            "Started tmux session %s for channel %s (resume=%s, session_id=%s, offset=%d)",
+            "Started tmux session %s for channel %s "
+            "(resume=%s, session_id=%s, offset=%d, probe_blocked=%s)",
             name,
             channel_key,
             resume_session_id is not None,
             session_id,
             initial_offset,
+            is_probe_blocked,
         )
 
     async def _spawn_tmux(
@@ -580,8 +669,17 @@ class TmuxManager:
           `-e`.
         """
         session_dir.mkdir(parents=True, exist_ok=True)
+        # Clear any leftover probe-blocked flag from a previous spawn on
+        # this channel before we start fresh. Other callers of
+        # `_spawn_tmux` (clear_context, switch_session, _swap_session_id)
+        # don't read the flag themselves, so without this discard a
+        # stale flag from a prior session could leak into the next
+        # `start_session` and falsely claim "blocked" when the probe
+        # actually succeeded this time around.
+        if channel_key is not None:
+            self._probe_blocked.discard(channel_key)
         await asyncio.to_thread(
-            subprocess.run, ["tmux", "kill-session", "-t", name], capture_output=True
+            subprocess.run, ["tmux", "kill-session", "-t", f"={name}"], capture_output=True
         )
 
         spawn_start = time.monotonic()
@@ -638,7 +736,7 @@ class TmuxManager:
             ready = await await_prompt_ready(name, timeout=remaining, clock=time.monotonic)
         if not ready:
             await asyncio.to_thread(
-                subprocess.run, ["tmux", "kill-session", "-t", name], capture_output=True
+                subprocess.run, ["tmux", "kill-session", "-t", f"={name}"], capture_output=True
             )
             raise RuntimeError("CC TUI start timeout")
 
@@ -650,10 +748,25 @@ class TmuxManager:
         get_bar_fn = codex_input_bar_content if provider == "codex" else claude_input_bar_content
         ready_input = await self._probe_input_ready(name, get_input_bar_fn=get_bar_fn)
         if not ready_input:
-            await asyncio.to_thread(
-                subprocess.run, ["tmux", "kill-session", "-t", name], capture_output=True
+            # Don't kill tmux. A failed probe is the strongest universal
+            # signal that input is blocked — almost always a startup
+            # modal (codex update prompt, trust dialog, accept-terms,
+            # any future codex/claude release with a new modal). The
+            # text-based whitelist in `is_modal_present` cannot keep up
+            # with new modals, but the empirical "the dot never landed"
+            # signal is universal. Keep tmux alive so the user can see
+            # the pane through `/tui` and dismiss the modal manually;
+            # the modal watchdog will also discover it on the next tick.
+            # `start_session` checks this set and registers the session
+            # in `_sessions` with `session_id=None` so /tui passes its
+            # is_active guard.
+            if channel_key is not None:
+                self._probe_blocked.add(channel_key)
+            logger.warning(
+                "TUI_IO: probe_failed_session_kept session=%s channel=%s",
+                name,
+                channel_key,
             )
-            raise RuntimeError("CC TUI input probe failed")
 
         if channel_key is not None:
             # Hand the remaining budget to the next _tail_until_done so its
@@ -676,7 +789,7 @@ class TmuxManager:
             ):
                 await asyncio.to_thread(
                     subprocess.run,
-                    ["tmux", "send-keys", "-t", session_name, "1", "Enter"],
+                    ["tmux", "send-keys", "-t", f"={session_name}:", "1", "Enter"],
                     capture_output=True,
                     check=False,
                 )
@@ -687,7 +800,7 @@ class TmuxManager:
                 return True
             await asyncio.sleep(0.5)
         await asyncio.to_thread(
-            subprocess.run, ["tmux", "kill-session", "-t", session_name], capture_output=True
+            subprocess.run, ["tmux", "kill-session", "-t", f"={session_name}"], capture_output=True
         )
         return False
 
@@ -820,6 +933,152 @@ class TmuxManager:
         """True if a tail loop is already running for this channel."""
         return channel_key in self._cancel_events
 
+    @staticmethod
+    def _claude_input_changed(pane_before: str, pane_after: str) -> bool:
+        """True when Claude's input bar changed without verified delivery.
+
+        A changed bar means the paste likely affected the TUI, but the stricter
+        delivery guard could not prove it is fresh. Re-pasting in that state can
+        duplicate user input, so the send path stops and surfaces an alert.
+        """
+        before_bar = claude_input_bar_content(pane_before)
+        after_bar = claude_input_bar_content(pane_after)
+        return after_bar is not None and after_bar != before_bar
+
+    async def _send_with_modal_guard(
+        self,
+        channel_key: ChannelKey,
+        state: TmuxSessionState,
+        prompt: str,
+    ) -> bool:
+        """Simplified Claude send pipeline: modal pre-check → paste → settle
+        → modal recheck → Enter.
+
+        Replaces the paste-verify retry loop (`_safe_send_and_enter` legacy
+        path) for Claude sessions. The retry loop's `prompt_visible_in_pane`
+        check produced false BLOCKED on every Claude TUI re-skin: 4 fixes in
+        2 days on 2026-04-23..24, plus the 2026-05-07 incident with stacked
+        paste residue from a prior BLOCKED. Empirical work in
+        `work/reference/tgcc-server.js` (Oleg's bot) shows that paste
+        verification is unnecessary when bracketed-paste delivery is used —
+        a single settle pause between paste and Enter is sufficient.
+
+        Defence remaining: `is_modal_present` is checked twice — before the
+        paste and after — to ensure Enter never confirms a modal dialog.
+        That is the load-bearing safety guarantee; the rest of the legacy
+        verification was working around its own false positives.
+
+        Contract:
+          True  → Enter was sent.
+          False → `_send_modal_alert` already posted a user-facing alert.
+
+        Lock is taken by the caller (send_direct / send_stream); this method
+        must not re-acquire it (would deadlock).
+        """
+        session_name = state.session_name
+        logger.info(
+            "TUI_IO: send_with_modal_guard session=%s len=%d",
+            session_name,
+            len(prompt),
+        )
+
+        # Step 1 — pre-send modal check. A modal here means Claude is
+        # waiting on a dialog (model picker, /usage, trust, auto-compact);
+        # pasting+Enter would silently confirm a menu item.
+        pane_before = await capture_pane(session_name)
+        if is_modal_present(pane_before):
+            await self._send_modal_alert(
+                channel_key,
+                state,
+                prompt,
+                pane_before,
+                reason="claude_modal_before_send",
+            )
+            return False
+
+        # Step 2 — bracketed paste, no Enter yet.
+        try:
+            await send_text_to_tmux(session_name, prompt, submit_enter=False)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning(
+                "TUI_IO: send_with_modal_guard send_text failed session=%s",
+                session_name,
+                exc_info=True,
+            )
+            await self._send_modal_alert(
+                channel_key,
+                state,
+                prompt,
+                pane_before,
+                reason="claude_send_error",
+            )
+            return False
+
+        # Step 3 — settle. Bracketed paste arrives as a single event but
+        # the TUI needs a frame to absorb it; without this Enter races the
+        # paste. Long/multiline payloads need more time to render the
+        # `[Pasted text #N]` chip / wrapped lines.
+        settle = (
+            _GUARD_SETTLE_LONG_SEC
+            if len(prompt) > _GUARD_LONG_PROMPT_THRESHOLD or "\n" in prompt
+            else _GUARD_SETTLE_SHORT_SEC
+        )
+        await asyncio.sleep(settle)
+
+        # Step 4 — post-paste modal check. Closes the race where a modal
+        # popped between the pre-check and now (auto-compact prompt, MCP
+        # auth, idle hooks). Cleanup with Ctrl+U so the orphaned paste
+        # does not stack onto the next message's input bar — that was the
+        # 2026-05-07 incident class.
+        pane_after_paste = await capture_pane(session_name)
+        if is_modal_present(pane_after_paste):
+            try:
+                await send_ctrl_u(session_name)
+            except (OSError, subprocess.SubprocessError):
+                # Best-effort — log and continue to alert. User must not
+                # be left in silence even if cleanup itself fails.
+                logger.warning(
+                    "TUI_IO: send_with_modal_guard C-u cleanup failed session=%s",
+                    session_name,
+                    exc_info=True,
+                )
+            await self._send_modal_alert(
+                channel_key,
+                state,
+                prompt,
+                pane_after_paste,
+                reason="claude_modal_after_send",
+            )
+            return False
+
+        # Step 5 — Enter. No retry: a single Enter is sufficient on
+        # bracketed-paste delivery (Oleg's bot uses one Enter; our Enter-
+        # retry loop was working around its own false-detection of
+        # "prompt didn't clear", not a real Enter delivery issue).
+        try:
+            await send_enter(session_name)
+        except (OSError, subprocess.SubprocessError):
+            logger.warning(
+                "TUI_IO: send_with_modal_guard send_enter failed session=%s",
+                session_name,
+                exc_info=True,
+            )
+            await self._send_modal_alert(
+                channel_key,
+                state,
+                prompt,
+                pane_after_paste,
+                reason="claude_enter_send_error",
+            )
+            return False
+
+        logger.info(
+            "TUI_IO: send_with_modal_guard delivered session=%s settle=%.2fs",
+            session_name,
+            settle,
+        )
+        return True
+
     async def _safe_send_and_enter(
         self,
         channel_key: ChannelKey,
@@ -842,6 +1101,21 @@ class TmuxManager:
         session_name = state.session_name
         if state.provider == "codex":
             return await self._safe_send_codex(channel_key, state, prompt)
+
+        # Claude path: simplified modal-guard pipeline. The legacy paste-
+        # retry / Enter-retry loop below is unreachable dead code, kept on
+        # purpose for one iteration so a `git revert` of the dispatch line
+        # restores the old behaviour without a textual conflict.
+        #
+        # TODO(2026-05-15): if no rollback incidents, remove the dead block
+        # below (everything in this method after this return), the helper
+        # `_send_enter_until_prompt_clears`, the static `_claude_input_changed`,
+        # the orphaned `session_name` local on the previous line, the
+        # `_CLAUDE_PASTE_RETRY_LIMIT` / `_CLAUDE_PASTE_POLL_*` constants, and
+        # the three direct-invocation tests of `_send_enter_until_prompt_clears`
+        # in tests/test_tmux_wave3_fixes.py (lines 131, 164, 200) which only
+        # pin the unreachable behaviour.
+        return await self._send_with_modal_guard(channel_key, state, prompt)
 
         baseline_captured_at = time.monotonic()
         pane_before = await capture_pane(session_name)
@@ -893,6 +1167,15 @@ class TmuxManager:
                     pane_after = pane_recheck
                     delivered = True
                     break
+                if self._claude_input_changed(pane_before, pane_recheck):
+                    logger.info(
+                        "TUI_IO: claude input changed without verified delivery "
+                        "session=%s attempt=%d; refusing repeat paste",
+                        session_name,
+                        paste_attempt,
+                    )
+                    pane_after = pane_recheck
+                    break
 
             try:
                 await send_text_to_tmux(session_name, prompt, submit_enter=False)
@@ -921,6 +1204,14 @@ class TmuxManager:
                     break
                 if prompt_visible_in_pane(pane_before, pane_after, prompt):
                     delivered = True
+                    break
+                if self._claude_input_changed(pane_before, pane_after):
+                    logger.info(
+                        "TUI_IO: claude input changed without verified delivery "
+                        "session=%s attempt=%d; refusing repeat paste",
+                        session_name,
+                        paste_attempt,
+                    )
                     break
                 if time.monotonic() >= deadline:
                     break
@@ -2025,7 +2316,7 @@ class TmuxManager:
         if state:
             logger.info("TUI_IO: cancel session=%s", state.session_name)
             subprocess.run(
-                ["tmux", "send-keys", "-t", state.session_name, "Escape"],
+                ["tmux", "send-keys", "-t", f"={state.session_name}:", "Escape"],
                 capture_output=True,
             )
 
@@ -2421,7 +2712,7 @@ class TmuxManager:
         _ = channel_key
         await asyncio.to_thread(
             subprocess.run,
-            ["tmux", "kill-session", "-t", state.session_name],
+            ["tmux", "kill-session", "-t", f"={state.session_name}"],
             capture_output=True,
         )
 
