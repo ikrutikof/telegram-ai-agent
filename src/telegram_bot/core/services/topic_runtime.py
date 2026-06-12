@@ -16,7 +16,7 @@ class BotDefaults:
     mode: Mode = "free"
     engine: Engine = "claude"
     model: str | None = None
-    exec_mode: ExecMode = "subprocess"
+    exec_mode: ExecMode = "tmux"
     stream_mode: StreamMode = "live"
 
 

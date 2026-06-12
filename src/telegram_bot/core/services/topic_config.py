@@ -36,7 +36,7 @@ _DEFAULT_STREAM_MODE: StreamMode = "live"
 #                bot restarts, but pays a lazy-start cost on first use.
 ExecMode = Literal["subprocess", "tmux"]
 _VALID_EXEC_MODES: set[str] = {"subprocess", "tmux"}
-_DEFAULT_EXEC_MODE: ExecMode = "subprocess"
+_DEFAULT_EXEC_MODE: ExecMode = "tmux"
 
 Engine = Literal["claude", "codex"]
 _VALID_ENGINES: set[str] = {"claude", "codex"}
