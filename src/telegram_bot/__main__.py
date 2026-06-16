@@ -67,15 +67,19 @@ async def process_queue_item(
     if session_changed and target_session_id:
         chat_id, thread_id = channel_key
         notification = t("ui.session_switched", sid=target_session_id[:8])
-        settings = topic_config.get_topic(thread_id) if thread_id is not None else None
+        # get_settings(channel_key), not get_topic(thread_id): DMs (thread_id
+        # is None) keep their model/permission_mode in the per-chat `dms`
+        # bucket. The old get_topic path returned None for DMs, so the resume
+        # keyboard rendered with no active-marker on either row.
+        settings = topic_config.get_settings(channel_key)
         try:
             await bot.send_message(
                 chat_id,
                 notification,
                 reply_markup=topic_keyboard(
-                    engine=settings.engine if settings else "claude",
-                    model=settings.model if settings else None,
-                    permission_mode=settings.permission_mode if settings else None,
+                    engine=settings.engine,
+                    model=settings.model,
+                    permission_mode=settings.permission_mode,
                 ),
                 message_thread_id=thread_id,
             )

@@ -86,7 +86,7 @@ def build_resume_startup_cmd(
     mcp_config: str | None,
     model: str | None,
     session_manager: object,
-    thread_id: int | None = None,
+    channel_key: ChannelKey = (0, None),
 ) -> list[str]:
     """Build provider-specific TUI resume argv."""
     if provider == "codex":
@@ -102,7 +102,7 @@ def build_resume_startup_cmd(
             mode=mode,
             mcp_config=mcp_config or "",
             resume_session_id=session_id,
-            thread_id=thread_id,
+            channel_key=channel_key,
         ),
     )
 
@@ -194,7 +194,7 @@ def restore_all(
                     mcp_config=state.mcp_config,
                     model=state.model,
                     session_manager=session_manager,
-                    thread_id=channel_key[1],
+                    channel_key=channel_key,
                 )
                 if not spawn_tmux_sync(
                     name=state.session_name,

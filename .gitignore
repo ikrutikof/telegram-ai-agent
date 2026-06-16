@@ -30,12 +30,15 @@ logs/
 session_mapping.json
 channel_sessions.json
 pinned_status.json
+usage_state.json
 tmux_sessions/
 data/
 .codex/.sync/
 
 # User config
 topic_config.json
+topic_config.json.bak.*
+topic_config.json.pre-migration-*
 
 # Temp files
 tmp/

@@ -120,21 +120,18 @@ def _resume_caption(
 @router.message(CommandStart())
 async def handle_start(message: Message, topic_config: TopicConfig) -> None:
     logger.debug("User %s started the bot", message.from_user and message.from_user.id)
+    key = channel_key(message)
     is_group = message.chat.type == ChatType.SUPERGROUP
     keyboard: ReplyKeyboardMarkup | ReplyKeyboardRemove
-    if is_group:
-        thread_id = message.message_thread_id
-        if thread_id is not None:
-            settings = topic_config.get_topic(thread_id)
-            keyboard = topic_keyboard(
-                engine=settings.engine,
-                model=settings.model,
-                permission_mode=settings.permission_mode,
-            )
-        else:
-            keyboard = topic_keyboard()
+    if is_group and key[1] is None:
+        keyboard = topic_keyboard()
     else:
-        keyboard = ReplyKeyboardRemove()
+        settings = topic_config.get_settings(key)
+        keyboard = topic_keyboard(
+            engine=settings.engine,
+            model=settings.model,
+            permission_mode=settings.permission_mode,
+        )
     await message.answer(
         text=t("ui.start_welcome"),
         reply_markup=keyboard,
@@ -179,7 +176,7 @@ async def _reset_channel(
     Dormant tmux → drop stale state and start a fresh TUI immediately.
     Otherwise → full subprocess reset + ui.new_session.
     """
-    settings = topic_config.get_topic(key[1])
+    settings = topic_config.get_settings(key)
     if tmux_manager.is_active(key):
         # clear_context respawns the tmux session; _spawn_tmux can fail
         # (tmux server shutdown race, readiness timeout, etc.). Without a
@@ -613,17 +610,14 @@ async def handle_permission_mode_reply_button(
     every successful tap with a one-line ack message that re-attaches a
     refreshed `topic_keyboard` carrying the new ✅ position.
     """
-    _, thread_id = channel_key(message)
-    if thread_id is None:
-        await message.answer(t("ui.permission_mode_not_in_forum"))
-        return
+    key = channel_key(message)
 
     text = message.text or ""
     new_mode = reply_permission_label_to_value(text)
     if new_mode is None:
         return
 
-    settings = topic_config.get_topic(thread_id)
+    settings = topic_config.get_settings(key)
     previous = settings.permission_mode
     if new_mode == previous:
         await message.answer(
@@ -636,13 +630,12 @@ async def handle_permission_mode_reply_button(
         )
         return
 
-    ok = await topic_config.update_permission_mode(thread_id, new_mode)  # type: ignore[arg-type]
+    ok = await topic_config.update_permission_mode(key, new_mode)  # type: ignore[arg-type]
     if not ok:
         await message.answer(t("ui.permission_mode_write_failed"))
         return
 
     pending_restart = False
-    key: ChannelKey = (message.chat.id, thread_id)
     if tmux_manager.is_active(key):
         steps = _shift_tab_count(previous, new_mode)
         if steps is None:
@@ -683,11 +676,8 @@ async def handle_model_reply_button(
     topic is on Claude) are silently ignored — the button does not belong
     to the active engine.
     """
-    _, thread_id = channel_key(message)
-    if thread_id is None:
-        return
-
-    settings = topic_config.get_topic(thread_id)
+    key = channel_key(message)
+    settings = topic_config.get_settings(key)
     text = message.text or ""
     new_model = reply_model_label_to_value(text, settings.engine)
     if new_model is None:
@@ -704,14 +694,12 @@ async def handle_model_reply_button(
         )
         return
 
-    key: ChannelKey = (message.chat.id, thread_id)
     if tmux_manager.is_processing(key) or message_queue.is_busy(key):
         await message.answer(t("ui.exec_mode_busy"))
         return
 
     user_id = message.from_user.id if message.from_user else None
     ok = await _apply_model_change(
-        thread_id=thread_id,
         new_model=new_model,
         topic_config=topic_config,
         tmux_manager=tmux_manager,
@@ -763,15 +751,15 @@ async def on_permission_mode_click(
         return
 
     chat_id = callback.message.chat.id
-    previous = topic_config.get_topic(thread_id).permission_mode
-    ok = await topic_config.update_permission_mode(thread_id, mode)  # type: ignore[arg-type]
+    key: ChannelKey = (chat_id, thread_id)
+    previous = topic_config.get_settings(key).permission_mode
+    ok = await topic_config.update_permission_mode(key, mode)  # type: ignore[arg-type]
     if not ok:
         await callback.answer(t("ui.permission_mode_write_failed"), show_alert=True)
         return
 
     pending_restart = False
     if previous != mode:
-        key: ChannelKey = (chat_id, thread_id)
         if tmux_manager.is_active(key):
             steps = _shift_tab_count(previous, mode)
             if steps is None:
@@ -840,7 +828,8 @@ async def on_stream_mode_click(
         )
         return
 
-    ok = await topic_config.update_stream_mode(thread_id, mode)  # type: ignore[arg-type]
+    key: ChannelKey = (callback.message.chat.id, thread_id)
+    ok = await topic_config.update_stream_mode(key, mode)  # type: ignore[arg-type]
     if not ok:
         await callback.answer(t("ui.stream_mode_write_failed"), show_alert=True)
         return
@@ -926,7 +915,7 @@ async def on_exec_mode_click(
     if previous_mode == "tmux" and new_mode == "subprocess":
         await tmux_manager.kill(key)
 
-    ok = await topic_config.update_exec_mode(thread_id, new_mode)
+    ok = await topic_config.update_exec_mode(key, new_mode)
     if not ok:
         await callback.answer(t("ui.exec_mode_write_failed"), show_alert=True)
         return
@@ -1007,7 +996,7 @@ async def on_engine_click(
         await callback.answer(t("ui.engine_already"))
         return
 
-    ok = await topic_config.update_engine_model(thread_id, new_engine, None)  # type: ignore[arg-type]
+    ok = await topic_config.update_engine_model(key, new_engine, None)  # type: ignore[arg-type]
     if not ok:
         await callback.answer(t("ui.engine_write_failed"), show_alert=True)
         return
@@ -1049,7 +1038,6 @@ def _model_display(model: str | None) -> str:
 
 async def _apply_model_change(
     *,
-    thread_id: int,
     new_model: str | None,
     topic_config: TopicConfig,
     tmux_manager: TmuxManager,
@@ -1063,16 +1051,16 @@ async def _apply_model_change(
     any live tmux pane and the cached subprocess session id so the next
     user message starts fresh under the new model.
     """
-    ok = await topic_config.update_model(thread_id, new_model)
+    ok = await topic_config.update_model(key, new_model)
     if not ok:
         return False
     if tmux_manager.is_active(key):
         await tmux_manager.kill(key)
     await session_manager.clear_provider_session(key)
     logger.info(
-        "model switched: user_id=%s thread_id=%s new_model=%s",
+        "model switched: user_id=%s channel_key=%s new_model=%s",
         user_id,
-        thread_id,
+        key,
         new_model,
     )
     return True
@@ -1129,7 +1117,6 @@ async def handle_model_command(
 
     user_id = message.from_user.id if message.from_user else None
     ok = await _apply_model_change(
-        thread_id=thread_id,
         new_model=new_model,
         topic_config=topic_config,
         tmux_manager=tmux_manager,
@@ -1190,7 +1177,6 @@ async def on_model_click(
 
     user_id = callback.from_user.id if callback.from_user else None
     ok = await _apply_model_change(
-        thread_id=thread_id,
         new_model=new_model,
         topic_config=topic_config,
         tmux_manager=tmux_manager,

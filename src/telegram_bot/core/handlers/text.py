@@ -67,7 +67,7 @@ async def handle_text(
     if (
         text.startswith("/")
         and route_slash_command(text) == "tui"
-        and topic_config.get_topic(key[1]).exec_mode == "tmux"
+        and topic_config.get_settings(key).exec_mode == "tmux"
     ):
         if not await ensure_exec_mode_ready(
             key, topic_config, tmux_manager, session_manager, message
@@ -86,7 +86,7 @@ async def handle_text(
             )
 
         if reply_ref is not None:
-            settings = topic_config.get_topic(key[1])
+            settings = topic_config.get_settings(key)
             if reply_ref.provider not in {"claude", "codex"}:
                 await source_msg.answer(t("ui.tui_session_missing"))
                 return
@@ -105,14 +105,10 @@ async def handle_text(
                 if tmux_manager.is_processing(key) or message_queue.is_busy(key):
                     await source_msg.answer(t("ui.exec_mode_busy"))
                     return
-                thread_id = key[1]
-                if thread_id is None:
-                    await source_msg.answer(t("ui.engine_not_in_forum"))
-                    return
                 if exec_mode_changed and provider_changed:
                     assert target_exec_mode is not None
                     ok = await topic_config.update_engine_model_exec_mode(
-                        thread_id,
+                        key,
                         reply_ref.provider,  # type: ignore[arg-type]
                         None,
                         target_exec_mode,
@@ -122,13 +118,13 @@ async def handle_text(
                         return
                 elif exec_mode_changed:
                     assert target_exec_mode is not None
-                    ok = await topic_config.update_exec_mode(thread_id, target_exec_mode)
+                    ok = await topic_config.update_exec_mode(key, target_exec_mode)
                     if not ok:
                         await source_msg.answer(t("ui.exec_mode_write_failed"))
                         return
                 elif provider_changed:
                     ok = await topic_config.update_engine_model(
-                        thread_id,
+                        key,
                         reply_ref.provider,  # type: ignore[arg-type]
                         None,
                     )

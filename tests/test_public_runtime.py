@@ -48,6 +48,18 @@ def test_public_start_wires_live_buffer_before_restore_all() -> None:
     assert source.index("tmux_manager.wire_live_buffer") < source.index("tmux_manager.restore_all")
 
 
+def test_session_switch_keyboard_uses_get_settings() -> None:
+    """Regression: the session-switch notification must read settings via
+    get_settings(channel_key) so DMs (thread_id=None) get their model/permission
+    markers from the per-chat bucket. The old get_topic(thread_id) path returned
+    None for DMs, rendering an unmarked resume keyboard."""
+    source = Path("src/telegram_bot/__main__.py").read_text(encoding="utf-8")
+
+    assert "settings = topic_config.get_settings(channel_key)" in source
+    # The DM-dropping pattern must be gone.
+    assert "get_topic(thread_id) if thread_id is not None else None" not in source
+
+
 def test_public_prompt_modes_are_available() -> None:
     prompts_dir = Path("src/telegram_bot/prompts")
     assert {path.name for path in prompts_dir.glob("*.md")} == {
@@ -183,7 +195,7 @@ def test_update_permission_mode_persists(tmp_path: Path) -> None:
     config_path.write_text(json.dumps({"topics": {}}), encoding="utf-8")
     config = TopicConfig(str(config_path), ".")
 
-    ok = asyncio.run(config.update_permission_mode(7, "acceptEdits"))
+    ok = asyncio.run(config.update_permission_mode((123, 7), "acceptEdits"))
     assert ok is True
 
     raw = json.loads(config_path.read_text(encoding="utf-8"))
@@ -198,7 +210,7 @@ def test_update_permission_mode_rejects_invalid(tmp_path: Path) -> None:
     config_path.write_text(json.dumps({"topics": {}}), encoding="utf-8")
     config = TopicConfig(str(config_path), ".")
 
-    ok = asyncio.run(config.update_permission_mode(7, "garbage"))  # type: ignore[arg-type]
+    ok = asyncio.run(config.update_permission_mode((123, 7), "garbage"))  # type: ignore[arg-type]
     assert ok is False
 
 
@@ -287,7 +299,7 @@ def test_topic_config_env_round_trip_preserves_field(tmp_path: Path) -> None:
 
     config = TopicConfig(str(config_path), ".")
     # Touch the file via a normal update path; env must survive.
-    asyncio.run(config.update_engine(9, "claude"))
+    asyncio.run(config.update_engine((123, 9), "claude"))
 
     reloaded = TopicConfig(str(config_path), ".").get_topic(9)
     assert reloaded.env == {"FOO": "bar"}
@@ -600,3 +612,66 @@ def test_run_cc_stream_omits_env_when_no_topic_override(tmp_path: Path, monkeypa
     asyncio.run(_run())
 
     assert captured_kwargs.get("env") is None
+
+
+def _resume_modal_env_pairs(cmd: list[str]) -> dict[str, str]:
+    """Extract `KEY=VAL` env-prefix pairs that precede `claude` in a startup argv."""
+    claude_idx = cmd.index("claude")
+    return dict(part.split("=", 1) for part in cmd[1:claude_idx])
+
+
+def test_tmux_startup_args_suppress_resume_modal(tmp_path: Path) -> None:
+    """Both new-session and resume argv must wrap `claude` with the env prefix
+    that disables CC's interactive 'Resume from summary' modal — otherwise the
+    bot deadlocks on a modal it cannot dismiss via send-keys."""
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="test-token",
+        project_root=str(tmp_path),
+        default_cwd=".",
+    )
+    manager = SessionManager(settings)
+
+    resume_cmd = manager.build_tmux_startup_args(resume_session_id="abc-123")
+    new_cmd = manager.build_tmux_startup_args(session_id_new="def-456")
+
+    for cmd in (resume_cmd, new_cmd):
+        assert cmd[0] == "env"
+        assert cmd.index("env") < cmd.index("claude")
+        pairs = _resume_modal_env_pairs(cmd)
+        assert pairs["CLAUDE_CODE_RESUME_THRESHOLD_MINUTES"].isdigit()
+        assert pairs["CLAUDE_CODE_RESUME_TOKEN_THRESHOLD"].isdigit()
+        # effectively-infinite, not the 70-min / 100k defaults
+        assert int(pairs["CLAUDE_CODE_RESUME_THRESHOLD_MINUTES"]) > 70
+        assert int(pairs["CLAUDE_CODE_RESUME_TOKEN_THRESHOLD"]) > 100_000
+
+    assert "--resume" in resume_cmd
+    assert "--session-id" in new_cmd
+
+
+def test_build_resume_startup_cmd_accepts_channel_key(tmp_path: Path) -> None:
+    """Regression: the resurrect path in restore_all must call
+    build_resume_startup_cmd with channel_key=, not the removed thread_id=."""
+    from telegram_bot.core.services.tmux_recovery import build_resume_startup_cmd
+
+    settings = Settings(
+        _env_file=None,
+        telegram_bot_token="test-token",
+        project_root=str(tmp_path),
+        default_cwd=".",
+    )
+    manager = SessionManager(settings)
+
+    cmd = build_resume_startup_cmd(
+        "claude",
+        cwd=str(tmp_path),
+        session_id="abc-123",
+        mode="free",
+        mcp_config="",
+        model=None,
+        session_manager=manager,
+        channel_key=(1, 42),
+    )
+
+    assert cmd[0] == "env"
+    assert "--resume" in cmd

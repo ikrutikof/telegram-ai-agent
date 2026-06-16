@@ -343,11 +343,10 @@ class TmuxManager:
         """
         if channel_key is None or self._topic_config is None:
             return None
-        thread_id = channel_key[1]
-        get_topic = getattr(self._topic_config, "get_topic", None)
-        if get_topic is None:
+        get_settings = getattr(self._topic_config, "get_settings", None)
+        if get_settings is None:
             return None
-        settings = get_topic(thread_id)
+        settings = get_settings(channel_key)
         return getattr(settings, "env", None)
 
     # --- Public API ---
@@ -539,7 +538,7 @@ class TmuxManager:
                 mode=mode,
                 mcp_config=mcp_config,
                 resume_session_id=resume_session_id,
-                thread_id=channel_key[1],
+                channel_key=channel_key,
             )
             # Seek past all events already in the transcript — they were
             # delivered to Telegram in the previous run. offset=0 would
@@ -551,7 +550,7 @@ class TmuxManager:
                 mode=mode,
                 mcp_config=mcp_config,
                 session_id_new=session_id,
-                thread_id=channel_key[1],
+                channel_key=channel_key,
             )
             initial_offset = 0
 
@@ -2412,7 +2411,7 @@ class TmuxManager:
                 mode=state.mode,
                 mcp_config=state.mcp_config,
                 session_id_new=new_session_id,
-                thread_id=channel_key[1],
+                channel_key=channel_key,
             )
             state.session_id = new_session_id
             state.transcript_path = None
@@ -2520,7 +2519,7 @@ class TmuxManager:
                 mode=state.mode,
                 mcp_config=state.mcp_config,
                 resume_session_id=new_session_id,
-                thread_id=channel_key[1],
+                channel_key=channel_key,
             )
         try:
             await self._spawn_tmux(
@@ -2563,7 +2562,7 @@ class TmuxManager:
     ) -> SwitchResult:
         """Switch live tmux to a selected transcript, or start it if dormant."""
         async with self._get_channel_lock(channel_key):
-            settings = topic_config.get_topic(channel_key[1])
+            settings = topic_config.get_settings(channel_key)
             runtime = resolve_topic_runtime_config(settings, defaults)
 
             if not self._validate_session_id_shape(target_session_id, target_provider):
@@ -2571,16 +2570,12 @@ class TmuxManager:
             if not target_transcript_path.exists():
                 return SwitchResult(kind="target_missing")
 
-            thread_id = channel_key[1]
-            if thread_id is None:
-                return SwitchResult(kind="config_write_failed")
-
             captured = self._sessions.get(channel_key)
             engine_changed = target_provider != runtime.engine
             mode_changed = runtime.exec_mode != "tmux"
             if mode_changed and engine_changed:
                 ok = await topic_config.update_engine_model_exec_mode(
-                    thread_id,
+                    channel_key,
                     target_provider,
                     None,
                     "tmux",
@@ -2592,12 +2587,12 @@ class TmuxManager:
                     await clear_provider(channel_key)
                 runtime = replace(runtime, engine=target_provider, model=None, exec_mode="tmux")
             elif mode_changed:
-                ok = await topic_config.update_exec_mode(thread_id, "tmux")
+                ok = await topic_config.update_exec_mode(channel_key, "tmux")
                 if not ok:
                     return SwitchResult(kind="config_write_failed")
                 runtime = replace(runtime, exec_mode="tmux")
             elif engine_changed:
-                ok = await topic_config.update_engine_model(thread_id, target_provider, None)
+                ok = await topic_config.update_engine_model(channel_key, target_provider, None)
                 if not ok:
                     return SwitchResult(kind="config_write_failed")
                 clear_provider = getattr(session_manager, "clear_provider_session", None)
@@ -2648,7 +2643,7 @@ class TmuxManager:
                 mcp_config=runtime_for_resume.mcp_config,
                 model=runtime.model,
                 session_manager=session_manager,
-                thread_id=channel_key[1],
+                channel_key=channel_key,
             )
             try:
                 await self._spawn_tmux(

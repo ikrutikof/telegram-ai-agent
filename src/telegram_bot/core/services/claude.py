@@ -94,6 +94,21 @@ __all__ = [
 _POLL_SEC = 30.0  # readline poll interval for inactivity check (not user-facing)
 _MODEL_OVERRIDE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,80}$")
 
+# CC 2.1.17x added an interactive "Resume from summary / full session" modal
+# that pops up when resuming a session older than CLAUDE_CODE_RESUME_THRESHOLD_MINUTES
+# (default 70) AND larger than CLAUDE_CODE_RESUME_TOKEN_THRESHOLD (default 100k).
+# The bot drives the TUI through `tmux send-keys` and cannot meaningfully pick
+# "summary vs full", so any modal on `--resume` deadlocks the session. We raise
+# both thresholds to effectively-infinite for every bot-spawned CC, suppressing
+# the modal without touching the user's interactive ~/.claude/settings.json.
+# Wrapping via `env ... claude` (rather than tmux `-e` or inherited process env)
+# is immune to the tmux-server-already-running env gotcha and covers every
+# spawn path (sync restore_all + async _spawn_tmux) from one chokepoint.
+_RESUME_MODAL_SUPPRESS_ENV: dict[str, str] = {
+    "CLAUDE_CODE_RESUME_THRESHOLD_MINUTES": "2147483647",
+    "CLAUDE_CODE_RESUME_TOKEN_THRESHOLD": "2147483647",
+}
+
 
 def _valid_model_override(model: object) -> str | None:
     if not isinstance(model, str):
@@ -289,11 +304,10 @@ class SessionManager:
         session.cwd / mode / mcp_config is owned by whoever instantiated the
         session and should not be overwritten.
         """
-        thread_id = channel_key[1]
-        if self._topic_config is None or thread_id is None:
+        if self._topic_config is None:
             return
 
-        topic = self._topic_config.get_topic(thread_id)
+        topic = self._topic_config.get_settings(channel_key)
         runtime = resolve_topic_runtime_config(
             topic,
             BotDefaults(
@@ -385,16 +399,16 @@ class SessionManager:
         session.last_activity = 0.0
         session.cancelled = False
 
-    def _resolve_permission_mode(self, thread_id: int | None) -> str:
-        """Return effective `--permission-mode` for this thread.
+    def _resolve_permission_mode(self, channel_key: ChannelKey) -> str:
+        """Return effective `--permission-mode` for this channel.
 
         Falls back to `bypassPermissions` (the historical default) when no
-        topic_config is wired or the topic has no override. Picker writes
-        land here on every call because TopicConfig reloads on mtime change.
+        topic_config is wired. Picker writes land here on every call because
+        TopicConfig reloads on mtime change.
         """
-        if self._topic_config is None or thread_id is None:
+        if self._topic_config is None:
             return "bypassPermissions"
-        return self._topic_config.get_topic(thread_id).permission_mode
+        return self._topic_config.get_settings(channel_key).permission_mode
 
     def _build_command(
         self,
@@ -407,7 +421,7 @@ class SessionManager:
     ) -> list[str]:
         """Build claude CLI command with mode-specific prompts, tools, and mcp-config."""
         mcp_path = mcp_config or str(Path(self._settings.project_root) / ".mcp.bot.json")
-        permission_mode = self._resolve_permission_mode(thread_id)
+        permission_mode = self._resolve_permission_mode((chat_id, thread_id))
         # ExitPlanMode is blocked in plan mode because CC's -p (non-interactive)
         # flow has no channel to approve it — calling it just returns
         # "Exit plan mode?" as is_error, which the LLM then hallucinates as a
@@ -547,7 +561,7 @@ class SessionManager:
         *,
         session_id_new: str | None = None,
         resume_session_id: str | None = None,
-        thread_id: int | None = None,
+        channel_key: ChannelKey = (0, None),
     ) -> list[str]:
         """Build CC TUI startup args for persistent tmux session.
 
@@ -592,7 +606,7 @@ class SessionManager:
         else:
             assert resume_session_id is not None  # narrowing for mypy
             session_flag = ["--resume", resume_session_id]
-        permission_mode = self._resolve_permission_mode(thread_id)
+        permission_mode = self._resolve_permission_mode(channel_key)
         # `--permission-mode bypassPermissions` is the spelled-out form of the
         # legacy `--dangerously-skip-permissions` flag; CC accepts it on TUI
         # startup the same way.
@@ -605,7 +619,11 @@ class SessionManager:
             if permission_mode == "plan"
             else "AskUserQuestion,EnterPlanMode"
         )
+        # `env KEY=VAL ... claude ...` — prefix carries the resume-modal
+        # suppression into the CC process regardless of how tmux spawns it.
         cmd = [
+            "env",
+            *(f"{k}={v}" for k, v in _RESUME_MODAL_SUPPRESS_ENV.items()),
             "claude",
             *session_flag,
             *permission_flag,
@@ -999,10 +1017,9 @@ class SessionManager:
         session = self._get_session(channel_key)
 
         async with session.lock:
-            thread_id = channel_key[1]
             requested_engine = session.engine
-            if self._topic_config is not None and thread_id is not None:
-                requested_engine = self._topic_config.get_topic(thread_id).engine
+            if self._topic_config is not None:
+                requested_engine = self._topic_config.get_settings(channel_key).engine
             available_engine = choose_available_engine(requested_engine)
             if available_engine is None:
                 logger.warning(
@@ -1019,15 +1036,15 @@ class SessionManager:
                 )
                 session.engine = available_engine
                 session.model = None
-                if self._topic_config is not None and thread_id is not None:
+                if self._topic_config is not None:
                     update_engine_model = getattr(self._topic_config, "update_engine_model", None)
                     if update_engine_model is not None:
-                        ok = await update_engine_model(thread_id, available_engine, None)
+                        ok = await update_engine_model(channel_key, available_engine, None)
                         if not ok:
                             logger.warning(
-                                "Failed to persist fallback engine=%s for thread_id=%s",
+                                "Failed to persist fallback engine=%s for channel %s",
                                 available_engine,
-                                thread_id,
+                                channel_key,
                             )
                 # Mirror manual /engine cleanup: drop the prior provider's
                 # session_id so the new engine doesn't try to resume a foreign
@@ -1307,7 +1324,7 @@ class SessionManager:
             and self._topic_config is not None
         ):
             try:
-                topic_settings = self._topic_config.get_topic(channel_key[1])
+                topic_settings = self._topic_config.get_settings(channel_key)
                 resolved_exec_mode = topic_settings.exec_mode
             except Exception:
                 logger.debug("record_message: failed to resolve exec_mode", exc_info=True)

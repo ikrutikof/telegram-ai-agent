@@ -10,9 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from aiogram.enums import ChatType, ParseMode
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import Message
+from aiogram.types import Message, ReplyKeyboardMarkup
 from aiogram.utils.text_decorations import HtmlDecoration
 
 from telegram_bot.core.keyboards import topic_keyboard
@@ -71,8 +71,7 @@ def _resolve_stream_mode(
     """Pick the stream_mode for a channel, falling back to verbose when unknown."""
     if topic_config is None:
         return _DEFAULT_CALLER_STREAM_MODE
-    thread_id = channel_key[1]
-    return topic_config.get_topic(thread_id).stream_mode
+    return topic_config.get_settings(channel_key).stream_mode
 
 
 _html_decorator = HtmlDecoration()
@@ -244,7 +243,7 @@ async def ensure_exec_mode_ready(
             )
             return True
 
-        settings = topic_config.get_topic(key[1])
+        settings = topic_config.get_settings(key)
         if settings.exec_mode != "tmux":
             return True
 
@@ -262,10 +261,7 @@ async def ensure_exec_mode_ready(
         engine = current_session.engine
         model = current_session.model
 
-        thread_id = key[1]
-        requested_engine = (
-            topic_config.get_topic(thread_id).engine if thread_id is not None else engine
-        )
+        requested_engine = topic_config.get_settings(key).engine
         available_engine = choose_available_engine(requested_engine)
         if available_engine is None:
             await source_msg.answer(t("ui.agent_cli_not_found"))
@@ -281,14 +277,13 @@ async def ensure_exec_mode_ready(
             model = None
             current_session.engine = available_engine
             current_session.model = None
-            if thread_id is not None:
-                ok = await topic_config.update_engine_model(thread_id, available_engine, None)
-                if not ok:
-                    logger.warning(
-                        "Failed to persist tmux fallback engine=%s for thread_id=%s",
-                        available_engine,
-                        thread_id,
-                    )
+            ok = await topic_config.update_engine_model(key, available_engine, None)
+            if not ok:
+                logger.warning(
+                    "Failed to persist tmux fallback engine=%s for channel_key=%s",
+                    available_engine,
+                    key,
+                )
             # Mirror manual /engine: drop the prior engine's session_id and notify
             # the user with the same wording. Without this the user only learns
             # about the swap by noticing lost context after the fact.
@@ -384,6 +379,7 @@ async def _format_and_send_chunks(
     *,
     label: str,
     record_fn: Callable[[int], None] | None = None,
+    reply_markup: ReplyKeyboardMarkup | None = None,
 ) -> None:
     """Split *content* into HTML chunks and send with plain fallback.
 
@@ -392,15 +388,19 @@ async def _format_and_send_chunks(
     for each successfully-sent chunk — used by the tmux path to record
     message_id → session_id for reply-to-resume. ``split_html_message``
     already runs markdown→HTML + sanitize, so callers pass raw content.
+    ``reply_markup`` is attached to every chunk; persistent reply keyboards
+    don't visually re-render on the client, so cost is negligible. This is
+    how tmux-mode keeps ``topic_keyboard`` visible — there is no final
+    aggregate message in tmux mode to attach it to.
     """
     chunks = split_html_message(content)
     for chunk in chunks:
 
         async def _send_html(c: str = chunk) -> Any:
-            return await ctx.message.answer(c, parse_mode=ParseMode.HTML)
+            return await ctx.message.answer(c, parse_mode=ParseMode.HTML, reply_markup=reply_markup)
 
         async def _send_plain(c: str = chunk) -> Any:
-            return await ctx.message.answer(c)
+            return await ctx.message.answer(c, reply_markup=reply_markup)
 
         outcome = await send_html_with_fallback(
             send_html=_send_html,
@@ -414,6 +414,23 @@ async def _format_and_send_chunks(
         if outcome.fatal:
             ctx.send_failed = True
             break
+
+
+def _build_topic_keyboard(ctx: _StreamCtx) -> ReplyKeyboardMarkup | None:
+    """Build topic_keyboard for the current channel.
+
+    Mirrors the dispatch in ``_send_final_response`` so tmux-mode keeps
+    the same UX as the legacy subprocess path. Returns a defaults-only
+    keyboard when ``topic_config`` is absent (boot path).
+    """
+    if ctx.topic_config is None:
+        return topic_keyboard()
+    settings = ctx.topic_config.get_settings(ctx.channel_key)
+    return topic_keyboard(
+        engine=settings.engine,
+        model=settings.model,
+        permission_mode=settings.permission_mode,
+    )
 
 
 def _record_tmux_message(ctx: _StreamCtx, msg_id: int) -> None:
@@ -453,6 +470,7 @@ async def _handle_text_event(ctx: _StreamCtx, event: StreamEvent) -> None:
         event.content,
         label=f"text {ctx.channel_key}",
         record_fn=lambda mid: _record_tmux_message(ctx, mid),
+        reply_markup=_build_topic_keyboard(ctx),
     )
 
 
@@ -469,6 +487,7 @@ async def _handle_result_message_event(ctx: _StreamCtx, event: StreamEvent) -> N
         event.content,
         label=f"result_message {ctx.channel_key}",
         record_fn=lambda mid: _record_tmux_message(ctx, mid),
+        reply_markup=_build_topic_keyboard(ctx),
     )
 
 
@@ -521,20 +540,17 @@ async def _send_final_response(ctx: _StreamCtx, final_text: str) -> None:
     progress updates. Aborts early if a prior handler already flipped
     ``send_failed`` (Telegram clearly rejecting everything).
     """
-    # Supergroup forum: topic_keyboard (model + permission buttons).
-    # Private chat: no keyboard (buttons would go to General topic).
-    is_group = ctx.message.chat.type == ChatType.SUPERGROUP
-    if is_group and ctx.topic_config is not None and ctx.channel_key[1] is not None:
-        topic_settings = ctx.topic_config.get_topic(ctx.channel_key[1])
+    # topic_keyboard applies to both forum topics and DMs — buttons share
+    # the same channel_key dispatch.
+    if ctx.topic_config is not None:
+        topic_settings = ctx.topic_config.get_settings(ctx.channel_key)
         reply_kb = topic_keyboard(
             engine=topic_settings.engine,
             model=topic_settings.model,
             permission_mode=topic_settings.permission_mode,
         )
-    elif is_group:
-        reply_kb = topic_keyboard()
     else:
-        reply_kb = None
+        reply_kb = topic_keyboard()
 
     chunks = split_html_message(final_text)
     response_message_ids: list[int] = []

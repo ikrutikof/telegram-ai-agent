@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from telegram_bot.core.types import ChannelKey
+
 logger = logging.getLogger(__name__)
 
 # prompts/ is scanned lazily so a new prompts/<mode>.md can be dropped at runtime
@@ -152,6 +154,10 @@ class TopicConfig:
         # the same second, leaving the cache stale.
         self._last_mtime: int = 0
         self._topics: dict[int, TopicSettings] = {}
+        # DM/non-forum channels keyed by chat_id. Same TopicSettings shape as
+        # topics — settings are uniform per ChannelKey, the split is just where
+        # the JSON parser/writer puts the entry.
+        self._dms: dict[int, TopicSettings] = {}
         self._routing: dict[str, int] = {}
         # Serializes external writes to topic_config.json. Concurrent with the
         # forum_topic handler's own lock — fine, both use atomic os.replace so
@@ -199,151 +205,10 @@ class TopicConfig:
 
     def _parse_config(self, raw: dict[str, object]) -> None:
         """Parse raw JSON dict into typed internal structures."""
-        topics: dict[int, TopicSettings] = {}
+        self._topics = self._parse_bucket(raw.get("topics", {}), label="topic")
+        self._dms = self._parse_bucket(raw.get("dms", {}), label="dm")
+
         routing: dict[str, int] = {}
-
-        # Parse topics
-        raw_topics = raw.get("topics", {})
-        if isinstance(raw_topics, dict):
-            for key, value in raw_topics.items():
-                try:
-                    thread_id = int(key)
-                except (ValueError, TypeError):
-                    logger.warning("Non-numeric thread_id key skipped: %r", key)
-                    continue
-
-                if not isinstance(value, dict):
-                    logger.warning("Invalid topic config for thread_id %d, skipping", thread_id)
-                    continue
-
-                name = str(value.get("name", ""))
-                topic_type = str(value.get("type", "assistant"))
-                mode = str(value.get("mode", "free"))
-                cwd = value.get("cwd")
-                mcp_config = value.get("mcp_config")
-
-                # Validate mode
-                if mode not in _valid_modes():
-                    logger.warning(
-                        "Invalid mode %r for topic %d, falling back to 'free'", mode, thread_id
-                    )
-                    mode = "free"
-
-                # Validate cwd
-                if cwd is not None:
-                    cwd = str(cwd)
-                    if not os.path.isabs(cwd):
-                        logger.warning(
-                            "Relative cwd path %r for topic %d, falling back to None",
-                            cwd,
-                            thread_id,
-                        )
-                        cwd = None
-                    elif not os.path.isdir(cwd):
-                        logger.warning(
-                            "Non-existent cwd directory %r for topic %d, falling back to None",
-                            cwd,
-                            thread_id,
-                        )
-                        cwd = None
-
-                # Validate mcp_config
-                if mcp_config is not None:
-                    mcp_config = str(mcp_config)
-                    if not os.path.isabs(mcp_config):
-                        logger.warning(
-                            "Relative mcp_config path %r for topic %d, falling back to None",
-                            mcp_config,
-                            thread_id,
-                        )
-                        mcp_config = None
-                    elif not os.path.isfile(mcp_config):
-                        logger.warning(
-                            "Non-existent mcp_config file %r for topic %d, falling back to None",
-                            mcp_config,
-                            thread_id,
-                        )
-                        mcp_config = None
-
-                # Validate stream_mode
-                raw_stream_mode = value.get("stream_mode", _DEFAULT_STREAM_MODE)
-                if raw_stream_mode not in _VALID_STREAM_MODES:
-                    logger.warning(
-                        "Invalid stream_mode %r for topic %d, falling back to %r",
-                        raw_stream_mode,
-                        thread_id,
-                        _DEFAULT_STREAM_MODE,
-                    )
-                    stream_mode: StreamMode = _DEFAULT_STREAM_MODE
-                else:
-                    stream_mode = raw_stream_mode
-
-                # Validate exec_mode.
-                # isinstance(raw, str) gate must precede the `in _VALID_EXEC_MODES`
-                # check — a list/dict/None value would otherwise raise
-                # TypeError: unhashable type during set membership and crash the
-                # entire config parse.
-                raw_exec_mode = value.get("exec_mode", _DEFAULT_EXEC_MODE)
-                if not isinstance(raw_exec_mode, str) or raw_exec_mode not in _VALID_EXEC_MODES:
-                    logger.warning(
-                        "Invalid exec_mode %r for topic %d, falling back to %r",
-                        raw_exec_mode,
-                        thread_id,
-                        _DEFAULT_EXEC_MODE,
-                    )
-                    exec_mode: ExecMode = _DEFAULT_EXEC_MODE
-                else:
-                    exec_mode = raw_exec_mode  # type: ignore[assignment]
-
-                raw_engine = value.get("engine", _DEFAULT_ENGINE)
-                if not isinstance(raw_engine, str) or raw_engine not in _VALID_ENGINES:
-                    logger.warning(
-                        "Invalid engine %r for topic %d, falling back to %r",
-                        raw_engine,
-                        thread_id,
-                        _DEFAULT_ENGINE,
-                    )
-                    engine: Engine = _DEFAULT_ENGINE
-                else:
-                    engine = raw_engine  # type: ignore[assignment]
-
-                raw_model = value.get("model")
-                model = _normalize_model(raw_model)
-                if isinstance(raw_model, str) and raw_model.strip() and model is None:
-                    logger.warning("Invalid model %r for topic %d, dropping", raw_model, thread_id)
-
-                raw_permission_mode = value.get("permission_mode", _DEFAULT_PERMISSION_MODE)
-                if (
-                    not isinstance(raw_permission_mode, str)
-                    or raw_permission_mode not in _VALID_PERMISSION_MODES
-                ):
-                    logger.warning(
-                        "Invalid permission_mode %r for topic %d, falling back to %r",
-                        raw_permission_mode,
-                        thread_id,
-                        _DEFAULT_PERMISSION_MODE,
-                    )
-                    permission_mode: PermissionMode = _DEFAULT_PERMISSION_MODE
-                else:
-                    permission_mode = raw_permission_mode  # type: ignore[assignment]
-
-                env = _normalize_env(value.get("env"), thread_id=thread_id)
-
-                topics[thread_id] = TopicSettings(
-                    name=name,
-                    type=topic_type,
-                    mode=mode,
-                    cwd=cwd,
-                    mcp_config=mcp_config,
-                    stream_mode=stream_mode,
-                    exec_mode=exec_mode,
-                    engine=engine,
-                    model=model,
-                    permission_mode=permission_mode,
-                    env=env,
-                )
-
-        # Parse routing
         raw_routing = raw.get("routing", {})
         if isinstance(raw_routing, dict):
             for key, value in raw_routing.items():
@@ -351,41 +216,232 @@ class TopicConfig:
                     routing[str(key)] = int(value)
                 except (ValueError, TypeError):
                     logger.warning("Invalid routing value for %r: %r, skipping", key, value)
-
-        self._topics = topics
         self._routing = routing
 
+    def _parse_bucket(self, raw_bucket: object, *, label: str) -> dict[int, TopicSettings]:
+        """Parse one JSON bucket ({"<int_id>": {...}}) into typed entries.
+
+        Shared between the topics and dms buckets — they have identical entry
+        shape (TopicSettings), only the key meaning differs (thread_id vs
+        chat_id). `label` is used as the prefix in warning logs so provenance
+        survives — e.g. "topic 123" vs "dm 680026".
+        """
+        result: dict[int, TopicSettings] = {}
+        if not isinstance(raw_bucket, dict):
+            return result
+
+        for raw_key, value in raw_bucket.items():
+            try:
+                entry_id = int(raw_key)
+            except (ValueError, TypeError):
+                logger.warning("Non-numeric %s key skipped: %r", label, raw_key)
+                continue
+
+            if not isinstance(value, dict):
+                logger.warning("Invalid %s config for id %d, skipping", label, entry_id)
+                continue
+
+            name = str(value.get("name", ""))
+            topic_type = str(value.get("type", "assistant"))
+            mode = str(value.get("mode", "free"))
+            cwd = value.get("cwd")
+            mcp_config = value.get("mcp_config")
+
+            if mode not in _valid_modes():
+                logger.warning(
+                    "Invalid mode %r for %s %d, falling back to 'free'", mode, label, entry_id
+                )
+                mode = "free"
+
+            if cwd is not None:
+                cwd = str(cwd)
+                if not os.path.isabs(cwd):
+                    logger.warning(
+                        "Relative cwd path %r for %s %d, falling back to None",
+                        cwd,
+                        label,
+                        entry_id,
+                    )
+                    cwd = None
+                elif not os.path.isdir(cwd):
+                    logger.warning(
+                        "Non-existent cwd directory %r for %s %d, falling back to None",
+                        cwd,
+                        label,
+                        entry_id,
+                    )
+                    cwd = None
+
+            if mcp_config is not None:
+                mcp_config = str(mcp_config)
+                if not os.path.isabs(mcp_config):
+                    logger.warning(
+                        "Relative mcp_config path %r for %s %d, falling back to None",
+                        mcp_config,
+                        label,
+                        entry_id,
+                    )
+                    mcp_config = None
+                elif not os.path.isfile(mcp_config):
+                    logger.warning(
+                        "Non-existent mcp_config file %r for %s %d, falling back to None",
+                        mcp_config,
+                        label,
+                        entry_id,
+                    )
+                    mcp_config = None
+
+            raw_stream_mode = value.get("stream_mode", _DEFAULT_STREAM_MODE)
+            if raw_stream_mode not in _VALID_STREAM_MODES:
+                logger.warning(
+                    "Invalid stream_mode %r for %s %d, falling back to %r",
+                    raw_stream_mode,
+                    label,
+                    entry_id,
+                    _DEFAULT_STREAM_MODE,
+                )
+                stream_mode: StreamMode = _DEFAULT_STREAM_MODE
+            else:
+                stream_mode = raw_stream_mode
+
+            # isinstance(raw, str) gate must precede the `in _VALID_EXEC_MODES`
+            # check — a list/dict/None value would otherwise raise
+            # TypeError: unhashable type during set membership and crash the
+            # entire config parse.
+            raw_exec_mode = value.get("exec_mode", _DEFAULT_EXEC_MODE)
+            if not isinstance(raw_exec_mode, str) or raw_exec_mode not in _VALID_EXEC_MODES:
+                logger.warning(
+                    "Invalid exec_mode %r for %s %d, falling back to %r",
+                    raw_exec_mode,
+                    label,
+                    entry_id,
+                    _DEFAULT_EXEC_MODE,
+                )
+                exec_mode: ExecMode = _DEFAULT_EXEC_MODE
+            else:
+                exec_mode = raw_exec_mode  # type: ignore[assignment]
+
+            raw_engine = value.get("engine", _DEFAULT_ENGINE)
+            if not isinstance(raw_engine, str) or raw_engine not in _VALID_ENGINES:
+                logger.warning(
+                    "Invalid engine %r for %s %d, falling back to %r",
+                    raw_engine,
+                    label,
+                    entry_id,
+                    _DEFAULT_ENGINE,
+                )
+                engine: Engine = _DEFAULT_ENGINE
+            else:
+                engine = raw_engine  # type: ignore[assignment]
+
+            raw_model = value.get("model")
+            model = _normalize_model(raw_model)
+            if isinstance(raw_model, str) and raw_model.strip() and model is None:
+                logger.warning("Invalid model %r for %s %d, dropping", raw_model, label, entry_id)
+
+            raw_permission_mode = value.get("permission_mode", _DEFAULT_PERMISSION_MODE)
+            if (
+                not isinstance(raw_permission_mode, str)
+                or raw_permission_mode not in _VALID_PERMISSION_MODES
+            ):
+                logger.warning(
+                    "Invalid permission_mode %r for %s %d, falling back to %r",
+                    raw_permission_mode,
+                    label,
+                    entry_id,
+                    _DEFAULT_PERMISSION_MODE,
+                )
+                permission_mode: PermissionMode = _DEFAULT_PERMISSION_MODE
+            else:
+                permission_mode = raw_permission_mode  # type: ignore[assignment]
+
+            env = _normalize_env(value.get("env"), thread_id=entry_id)
+
+            result[entry_id] = TopicSettings(
+                name=name,
+                type=topic_type,
+                mode=mode,
+                cwd=cwd,
+                mcp_config=mcp_config,
+                stream_mode=stream_mode,
+                exec_mode=exec_mode,
+                engine=engine,
+                model=model,
+                permission_mode=permission_mode,
+                env=env,
+            )
+        return result
+
     def get_topic(self, thread_id: int | None) -> TopicSettings:
-        """Return settings for a thread_id. Unknown/None returns defaults."""
+        """Legacy forum-only accessor — reads `_topics` by thread_id.
+
+        Kept for non-DM call sites that already have a bare thread_id and do
+        not need to distinguish DMs from defaults. New code should prefer
+        `get_settings(channel_key)` so DM (thread_id=None) entries hit the
+        per-chat bucket instead of falling back to defaults.
+        """
         self._maybe_reload()
         if thread_id is None:
             return _default_topic()
         return self._topics.get(thread_id, _default_topic())
+
+    def get_settings(self, channel_key: ChannelKey) -> TopicSettings:
+        """Return settings for a ChannelKey. Unknown returns defaults.
+
+        Dispatches by thread_id: None → `_dms[chat_id]`, otherwise →
+        `_topics[thread_id]`. Same fallback to defaults if the key has no
+        explicit entry yet.
+        """
+        self._maybe_reload()
+        bucket, entry_id = self._resolve_bucket(channel_key)
+        return bucket.get(entry_id, _default_topic())
+
+    def _resolve_bucket(
+        self, channel_key: ChannelKey
+    ) -> tuple[dict[int, TopicSettings], int]:
+        """Pick the in-memory bucket for a ChannelKey.
+
+        thread_id=None → DMs (key by chat_id), else topics (key by thread_id).
+        """
+        chat_id, thread_id = channel_key
+        if thread_id is None:
+            return self._dms, chat_id
+        return self._topics, thread_id
+
+    @staticmethod
+    def _resolve_bucket_name(channel_key: ChannelKey) -> tuple[str, int]:
+        """JSON bucket name and entry id for write helpers."""
+        chat_id, thread_id = channel_key
+        if thread_id is None:
+            return "dms", chat_id
+        return "topics", thread_id
 
     def get_routing(self, notification_type: str) -> int | None:
         """Return thread_id for a notification type, or None if not configured."""
         self._maybe_reload()
         return self._routing.get(notification_type)
 
-    async def _update_topic_field(
-        self, *, thread_id: int, field_name: str, value: object, log_label: str
+    async def _update_field(
+        self,
+        *,
+        channel_key: ChannelKey,
+        field_name: str,
+        value: object,
+        log_label: str,
     ) -> bool:
-        """Persist a single field on one topic atomically.
+        """Persist a single field for one ChannelKey atomically.
 
-        Shared body of `update_stream_mode` and `update_exec_mode` — both
-        differ only in (a) the input-validation set and (b) the key to
-        set. Validation happens in the callers; this helper just handles
-        the read-modify-write cycle under `self._write_lock`.
-
-        `log_label` is used as the prefix for all warning/info records
-        so the provenance (stream_mode vs exec_mode) survives in logs.
+        Writes into the JSON bucket matching the channel kind (DM vs topic).
+        Shared body of update_* helpers — validation happens in the callers,
+        this just handles the read-modify-write cycle under `self._write_lock`.
         """
+        bucket_name, entry_id = self._resolve_bucket_name(channel_key)
         async with self._write_lock:
             try:
                 with open(self._config_path, encoding="utf-8") as f:
                     data: Any = json.load(f)
             except FileNotFoundError:
-                data = {"topics": {}}
+                data = {bucket_name: {}}
             except (json.JSONDecodeError, OSError) as exc:
                 logger.warning("%s: cannot read config: %s", log_label, exc)
                 return False
@@ -393,17 +449,17 @@ class TopicConfig:
             if not isinstance(data, dict):
                 logger.warning("%s: config top-level not an object", log_label)
                 return False
-            topics = data.setdefault("topics", {})
-            if not isinstance(topics, dict):
-                logger.warning("%s: topics is not an object", log_label)
+            bucket = data.setdefault(bucket_name, {})
+            if not isinstance(bucket, dict):
+                logger.warning("%s: %s is not an object", log_label, bucket_name)
                 return False
 
-            key = str(thread_id)
-            topic = topics.setdefault(key, {})
-            if not isinstance(topic, dict):
-                logger.warning("%s: topic %s is not an object", log_label, key)
+            key = str(entry_id)
+            entry = bucket.setdefault(key, {})
+            if not isinstance(entry, dict):
+                logger.warning("%s: %s/%s is not an object", log_label, bucket_name, key)
                 return False
-            topic[field_name] = value
+            entry[field_name] = value
 
             path = Path(self._config_path)
             try:
@@ -418,19 +474,24 @@ class TopicConfig:
                 logger.warning("%s: write failed: %s", log_label, exc)
                 return False
 
-        logger.info("Set %s=%s for thread_id=%d", field_name, value, thread_id)
+        logger.info("Set %s=%s for %s/%d", field_name, value, bucket_name, entry_id)
         return True
 
-    async def _update_topic_fields(
-        self, *, thread_id: int, values: dict[str, object], log_label: str
+    async def _update_fields(
+        self,
+        *,
+        channel_key: ChannelKey,
+        values: dict[str, object],
+        log_label: str,
     ) -> bool:
-        """Persist multiple fields on one topic with one atomic file replace."""
+        """Persist multiple fields for one ChannelKey with one atomic file replace."""
+        bucket_name, entry_id = self._resolve_bucket_name(channel_key)
         async with self._write_lock:
             try:
                 with open(self._config_path, encoding="utf-8") as f:
                     data: Any = json.load(f)
             except FileNotFoundError:
-                data = {"topics": {}}
+                data = {bucket_name: {}}
             except (json.JSONDecodeError, OSError) as exc:
                 logger.warning("%s: cannot read config: %s", log_label, exc)
                 return False
@@ -438,17 +499,17 @@ class TopicConfig:
             if not isinstance(data, dict):
                 logger.warning("%s: config top-level not an object", log_label)
                 return False
-            topics = data.setdefault("topics", {})
-            if not isinstance(topics, dict):
-                logger.warning("%s: topics is not an object", log_label)
+            bucket = data.setdefault(bucket_name, {})
+            if not isinstance(bucket, dict):
+                logger.warning("%s: %s is not an object", log_label, bucket_name)
                 return False
 
-            key = str(thread_id)
-            topic = topics.setdefault(key, {})
-            if not isinstance(topic, dict):
-                logger.warning("%s: topic %s is not an object", log_label, key)
+            key = str(entry_id)
+            entry = bucket.setdefault(key, {})
+            if not isinstance(entry, dict):
+                logger.warning("%s: %s/%s is not an object", log_label, bucket_name, key)
                 return False
-            topic.update(values)
+            entry.update(values)
 
             path = Path(self._config_path)
             try:
@@ -463,59 +524,61 @@ class TopicConfig:
                 logger.warning("%s: write failed: %s", log_label, exc)
                 return False
 
-        logger.info("Set %s for thread_id=%d", values, thread_id)
+        logger.info("Set %s for %s/%d", values, bucket_name, entry_id)
         return True
 
-    async def update_stream_mode(self, thread_id: int, mode: StreamMode) -> bool:
-        """Persist a new stream_mode for one topic. Returns False on bad input."""
+    async def update_stream_mode(self, channel_key: ChannelKey, mode: StreamMode) -> bool:
+        """Persist a new stream_mode for one channel. Returns False on bad input."""
         if mode not in _VALID_STREAM_MODES:
             logger.warning("update_stream_mode: invalid mode %r", mode)
             return False
-        return await self._update_topic_field(
-            thread_id=thread_id,
+        return await self._update_field(
+            channel_key=channel_key,
             field_name="stream_mode",
             value=mode,
             log_label="update_stream_mode",
         )
 
-    async def update_exec_mode(self, thread_id: int, mode: str) -> bool:
-        """Persist a new exec_mode for one topic. Returns False on bad input."""
+    async def update_exec_mode(self, channel_key: ChannelKey, mode: str) -> bool:
+        """Persist a new exec_mode for one channel. Returns False on bad input."""
         if mode not in _VALID_EXEC_MODES:
             logger.warning("update_exec_mode: invalid mode %r", mode)
             return False
-        return await self._update_topic_field(
-            thread_id=thread_id,
+        return await self._update_field(
+            channel_key=channel_key,
             field_name="exec_mode",
             value=mode,
             log_label="update_exec_mode",
         )
 
-    async def update_engine(self, thread_id: int, engine: Engine) -> bool:
-        """Persist a new engine for one topic. Returns False on bad input."""
+    async def update_engine(self, channel_key: ChannelKey, engine: Engine) -> bool:
+        """Persist a new engine for one channel. Returns False on bad input."""
         if engine not in _VALID_ENGINES:
             logger.warning("update_engine: invalid engine %r", engine)
             return False
-        return await self._update_topic_field(
-            thread_id=thread_id,
+        return await self._update_field(
+            channel_key=channel_key,
             field_name="engine",
             value=engine,
             log_label="update_engine",
         )
 
-    async def update_model(self, thread_id: int, model: str | None) -> bool:
-        """Persist model for one topic. None is written as JSON null."""
+    async def update_model(self, channel_key: ChannelKey, model: str | None) -> bool:
+        """Persist model for one channel. None is written as JSON null."""
         normalized = _normalize_model(model)
         if isinstance(model, str) and model.strip() and normalized is None:
             logger.warning("update_model: invalid model %r", model)
             return False
-        return await self._update_topic_field(
-            thread_id=thread_id,
+        return await self._update_field(
+            channel_key=channel_key,
             field_name="model",
             value=normalized,
             log_label="update_model",
         )
 
-    async def update_engine_model(self, thread_id: int, engine: Engine, model: str | None) -> bool:
+    async def update_engine_model(
+        self, channel_key: ChannelKey, engine: Engine, model: str | None
+    ) -> bool:
         """Persist engine and model together with one atomic config write."""
         if engine not in _VALID_ENGINES:
             logger.warning("update_engine_model: invalid engine %r", engine)
@@ -524,19 +587,21 @@ class TopicConfig:
         if isinstance(model, str) and model.strip() and normalized is None:
             logger.warning("update_engine_model: invalid model %r", model)
             return False
-        return await self._update_topic_fields(
-            thread_id=thread_id,
+        return await self._update_fields(
+            channel_key=channel_key,
             values={"engine": engine, "model": normalized},
             log_label="update_engine_model",
         )
 
-    async def update_permission_mode(self, thread_id: int, mode: PermissionMode) -> bool:
-        """Persist a new permission_mode for one topic. Returns False on bad input."""
+    async def update_permission_mode(
+        self, channel_key: ChannelKey, mode: PermissionMode
+    ) -> bool:
+        """Persist a new permission_mode for one channel. Returns False on bad input."""
         if mode not in _VALID_PERMISSION_MODES:
             logger.warning("update_permission_mode: invalid mode %r", mode)
             return False
-        return await self._update_topic_field(
-            thread_id=thread_id,
+        return await self._update_field(
+            channel_key=channel_key,
             field_name="permission_mode",
             value=mode,
             log_label="update_permission_mode",
@@ -544,7 +609,7 @@ class TopicConfig:
 
     async def update_engine_model_exec_mode(
         self,
-        thread_id: int,
+        channel_key: ChannelKey,
         engine: Engine,
         model: str | None,
         exec_mode: str,
@@ -560,8 +625,8 @@ class TopicConfig:
         if isinstance(model, str) and model.strip() and normalized is None:
             logger.warning("update_engine_model_exec_mode: invalid model %r", model)
             return False
-        return await self._update_topic_fields(
-            thread_id=thread_id,
+        return await self._update_fields(
+            channel_key=channel_key,
             values={"engine": engine, "model": normalized, "exec_mode": exec_mode},
             log_label="update_engine_model_exec_mode",
         )
